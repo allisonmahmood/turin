@@ -7,9 +7,9 @@
 # its own, away from the layout's origin and at different scales, and removed at the end.
 # The picker must open on the output under the pointer and stay there, move when the pointer
 # goes to the other one, and find a pointer that left before its overlay appeared. The first
-# two have broken without Turin changing: what Hyprland sends
-# an overlay about a pointer on another monitor, and what Qt reports for a pointer entering
-# one, are outside every other test.
+# two have broken without Turin changing: what Hyprland sends an overlay about a pointer on
+# another monitor, and what Qt reports for a pointer entering one, are outside every other test.
+# Neither a usage error nor a second capture may take what the first capture has.
 set -euo pipefail
 state=$(realpath -- "${1:?the nested Hyprland state directory}")
 turin=$(realpath -- "${2:?a turin binary}")
@@ -123,6 +123,52 @@ lands_on PICKER-A ||
 lands_on PICKER-B ||
   { echo "FAIL: the pointer left for PICKER-B before the overlay appeared, the picker is on: $(overlay_on)" >&2; sed 's/^/  /' "$run/log" >&2; exit 1; }
 echo "The picker found a pointer that left before its overlay appeared."
+
+# A command line Turin does not understand, or that asks for help, is no second capture, which
+# would close the picker.
+turin_here() {
+  env "${asking[@]}" XDG_CONFIG_HOME="$run/config" XDG_DATA_HOME="$run/data" XDG_STATE_HOME="$run/state" \
+    XDG_CACHE_HOME="$run/cache" TMPDIR="$run/tmp" OMACAP_RUNTIME_DIR="$run/runtime" \
+    QT_QPA_PLATFORM=wayland "$turin" "$@" >"$run/second.log" 2>&1
+}
+! turin_here -copy || { echo "FAIL: turin -copy is no usage error" >&2; exit 1; }
+turin_here --help-all
+sleep 0.3
+[[ $(overlay_on) == PICKER-B ]] ||
+  { echo "FAIL: a usage error or --help-all closed the picker" >&2; exit 1; }
+echo "A usage error and --help-all left the picker open."
+
+# A second capture while the first is still being copied: there is no picker to close any more,
+# and the preview, the clipboard and the file are the first one's to finish.
+kill "$picker"
+wait "$picker" 2>/dev/null || true
+pointer_to 2500 600
+cat >"$run/bin/wl-copy" <<WRAPPER
+#!/bin/sh
+sleep 1.5
+exec "$(command -v wl-copy)" "\$@"
+WRAPPER
+chmod +x "$run/bin/wl-copy"
+asking=("HYPRLAND_INSTANCE_SIGNATURE=$instance" "PATH=$run/bin:$PATH")
+open_capture fullscreen
+previewed() { hyprctl clients -j | jq -e --argjson pid "$picker" 'any(.[]; .pid == $pid and .mapped)' >/dev/null; }
+saved() { compgen -G "$run/pictures/Screenshots/*.png" >/dev/null; }
+for _ in $(seq 60); do
+  previewed && break
+  sleep 0.05
+done
+previewed && ! saved ||
+  { echo "FAIL: no preview ahead of a slow copy" >&2; sed 's/^/  /' "$run/log" >&2; exit 1; }
+turin_here
+for _ in $(seq 80); do
+  saved && break
+  sleep 0.05
+done
+sleep 0.5
+saved && previewed && [[ -z $(overlay_on) ]] ||
+  { echo "FAIL: a second capture took the first one's preview or file" >&2; sed 's/^/  /' "$run/log" >&2; exit 1; }
+asking=("HYPRLAND_INSTANCE_SIGNATURE=$instance")
+echo "A second capture during a slow copy left the first one's preview and file."
 
 # Exercise the real preview process, including Qt's title as Hyprland sees it.
 kill "$picker"

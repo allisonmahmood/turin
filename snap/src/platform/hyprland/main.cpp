@@ -28,6 +28,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QDeadlineTimer>
 #include <QTimer>
 #include <QApplication>
 
@@ -89,9 +90,14 @@ public:
       char bytes[32];
       while (::read(fds_[1], bytes, sizeof(bytes)) > 0) {
       }
-      QCoreApplication::quit();
+      if (declines && declines())
+        notifier_->setEnabled(true);
+      else
+        QCoreApplication::quit();
     });
   }
+  /// Whether to go on although asked to quit.
+  std::function<bool()> declines;
 
   ~PosixSignalNotifier() override {
     if (sigintInstalled_)
@@ -240,6 +246,10 @@ int snapMain(int argc, char **argv) {
   QCommandLineParser startupParser;
   configureCaptureCommandLine(startupParser, true);
   const bool startupParsed = startupParser.parse(rawArguments);
+  // That one also takes what Qt will have removed by then, and -copy for
+  // --copy. What it alone understands, the parser after Qt decides.
+  QCommandLineParser plainParser;
+  configureCaptureCommandLine(plainParser);
   const bool windowedEditorProcess = startupParsed &&
       windowedEditorRequested(startupParser, loadEditorWindowMode(defaultConfigPath()));
   // The lock and the screen before Qt: the compositor hands over its next
@@ -247,10 +257,10 @@ int snapMain(int argc, char **argv) {
   // command line gets wrong, the parser below reports.
   std::expected<CaptureRequest, CaptureRequestError> resolved =
       std::unexpected(CaptureRequestError{});
-  if (startupParsed && !startupParser.isSet(QStringLiteral("help")) &&
-      !startupParser.isSet(QStringLiteral("help-all")) &&
-      !startupParser.isSet(QStringLiteral("version")))
-    resolved = resolveCaptureRequest(startupParser);
+  if (plainParser.parse(rawArguments) && !plainParser.isSet(QStringLiteral("help")) &&
+      !plainParser.isSet(QStringLiteral("help-all")) &&
+      !plainParser.isSet(QStringLiteral("version")))
+    resolved = resolveCaptureRequest(plainParser);
   std::optional<QLockFile> instanceLock;
   // Takes the lock for `wanted`. An exit code when this process ends here.
   const auto takeLock = [&instanceLock](const CaptureRequest &wanted) -> std::optional<int> {
@@ -484,6 +494,15 @@ int snapMain(int argc, char **argv) {
   // process ends once both have.
   bool previewOpen = false;
   bool editorClosed = false;
+  // A capture that finds the lock taken asks its holder to quit, to dismiss
+  // the picker. From the preview on there is none: this screenshot is still
+  // being copied and saved, and its preview stays. The capture may ask a
+  // moment late, having seen the lock just before it was let go.
+  QDeadlineTimer askedLate(0);
+  signalNotifier.declines = [&] {
+    const bool saving = preview && !editorClosed && !owned->isVisible();
+    return saving || (previewOpen && !askedLate.hasExpired());
+  };
   editor.setPreviewOpener([&](const QImage &card) {
     // Hyprland knows a pin by its exact title, which the app's name would
     // otherwise follow.
@@ -519,6 +538,7 @@ int snapMain(int argc, char **argv) {
       return;
     }
     instanceLock->unlock();
+    askedLate.setRemainingTime(1000);
     // The pin conceals itself from recordings.
     concealment.reset();
     recording.reset();

@@ -586,7 +586,10 @@ public:
     // Once the caller is through: the editor that hands over the file still
     // has to close, and Edit would find it open.
     if (auto action = std::exchange(whenAdopted_, {}))
-      QTimer::singleShot(0, this, std::move(action));
+      QTimer::singleShot(0, this, [this, action = std::move(action)] {
+        if (!closing_)
+          action();
+      });
   }
 
   void setPlacementSnapshot(const QRect &screen, const QVector<CompositorPin> &pins) {
