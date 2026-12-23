@@ -39,6 +39,7 @@ class InlineTextEdit;
 class ShortcutGuide;
 class ScrollCapturePanel;
 class PinSnapshotFile;
+class UnclaimedPinSnapshot;
 class OverlaySurface;
 /// Corner radius for the dashed selection box around `annotation`, drawn
 /// `inset` px outside its bounds. A rounded rectangle or text pill inside a
@@ -72,6 +73,10 @@ public:
 signals:
   /** Emitted (GUI thread) after a background monitor capture finishes. */
   void captureReady(bool ok, const QString &error);
+  /** The editor closed for good; its workers may still be writing. */
+  void closed();
+  /** Copying or saving the screenshot failed, and the editor is back with it. */
+  void outputFailed(const QString &error);
 
 public:
   /**
@@ -82,6 +87,15 @@ public:
    * false, for callers that never show the overlay.
    */
   void startCapture(CaptureMode mode, bool includeWindows);
+  /**
+   * startCapture() for a capture already under way. An editor not yet shown
+   * paints nothing until it lands, so it can be shown, and its surface set up,
+   * without getting into the capture.
+   */
+  void awaitCapture(CaptureMode mode, const QFuture<ScreenCapture> &capture);
+  /** Does what the picker's first paint needs besides the screen itself, while
+   *  that is still on its way: memory to paint into, and the fonts. */
+  void prepareFirstPaint();
   /**
    * Moves the picker to the monitor under the pointer, when that is another
    * one and nothing has been picked yet: that monitor is captured on a worker,
@@ -257,6 +271,11 @@ private:
     QString error;
     bool snapshotsSuppressed = false;
     bool savedPreview = false;
+    /// Set on a result that comes ahead of the final one: what the preview
+    /// shows, before anything is encoded (setPreviewOpener()).
+    QImage card = {};
+    /// The snapshot that preview gets, on the final one.
+    std::shared_ptr<UnclaimedPinSnapshot> preview = {};
   };
   /// What reopening a shelved capture reads off disk: the full-resolution
   /// source plus its operation log. Loaded on the worker pool, not the UI
@@ -359,6 +378,12 @@ public:
     finishWatcher_.setFuture(future.then([](bool) { return FinishResult{}; }));
   }
   /// Exercises output/handoff without starting another smoke-test process.
+  /** Opens a preview in the host's own process, showing `card`; null when it
+   *  cannot. With one set, a preview shows as soon as its capture is rendered,
+   *  while that is still being saved and copied. Otherwise it is a process
+   *  started once both are done. */
+  using PreviewOpener = std::function<QWidget *(const QImage &card)>;
+  void setPreviewOpener(PreviewOpener opener) { previewOpener_ = std::move(opener); }
   void setProcessLauncherForTest(
       std::function<bool(const QString &, const QStringList &)> launcher) {
     processLauncher_ = std::move(launcher);
@@ -377,6 +402,9 @@ public:
   void dismiss();
   /// Whether nothing the destructor waits for still runs, so a host that
   /// outlives editors can delete a closed one without its GUI thread waiting.
+  /// Whether a screenshot is on its way out: picked, and not copied and saved
+  /// yet. Quitting now would lose its preview.
+  [[nodiscard]] bool outputting() const { return finishing_ || phase_ == Phase::Export; }
   [[nodiscard]] bool workersIdle() const;
   /// Whether the select phase is in scroll mode. Test accessor.
   [[nodiscard]] bool scrollModeForTest() const { return scrollMode_; }
@@ -759,6 +787,8 @@ private:
   void chooseBackdropImage();
   void finish(OutputMode mode);
   void completeFinish(const FinishResult &result);
+  /// From finish() until its outcome is known.
+  bool finishing_ = false;
   void handleEscape();
   void handleToolbar(const QString &action);
   void paintEdit(QPainter &painter);
@@ -811,6 +841,7 @@ private:
   void startRecording();
   void cycleRecordDevice(bool camera);
   void paintSelect(QPainter &painter);
+  void paintSelectChrome(QPainter &painter);
   void refreshBackdropCache();
   void refreshComposedCapture();
   void runOcr(const QRectF &localSelection = {});
@@ -890,6 +921,10 @@ private:
   bool windowedPresentation_ = false;
   ShortcutGuide *shortcutGuide_ = nullptr;
   std::function<bool(const QString &, const QStringList &)> processLauncher_;
+  PreviewOpener previewOpener_;
+  /// The preview opened ahead of this capture's output; it may be closed.
+  QPointer<QWidget> earlyPreview_;
+  bool previewOpenedEarly_ = false;
   bool windowedHandoffOnEdit_ = false;
   bool windowedBackdropOpaque_ = true;
   Phase phase_ = Phase::Select;
@@ -1066,15 +1101,10 @@ private:
   // Pristine image owned by the in-flight or last snapshot write.
   qint64 snapshotSourceKey_ = 0;
   // Background monitor capture fed to CaptureEditor::CaptureMode dispatch.
-  struct CaptureJob {
-    bool ok = false;
-    CaptureData capture;
-    QString error;
-  };
-  QFutureWatcher<CaptureJob> captureWatcher_;
+  QFutureWatcher<ScreenCapture> captureWatcher_;
   // followPointer()'s capture of the monitor under the pointer, for the screen
   // followScreen_. A screen whose job or move fails joins unfollowable_.
-  QFutureWatcher<CaptureJob> followWatcher_;
+  QFutureWatcher<ScreenCapture> followWatcher_;
   bool following_ = false;
   QString followScreen_;
   QStringList unfollowable_;
@@ -1088,7 +1118,7 @@ private:
   QTimer pointerAway_;
   // Whether the surface has moved monitors; its enter positions go unused since.
   bool remapped_ = false;
-  // `hyprctl cursorpos`, asked when the pointer enters or leaves the overlay,
+  // Hyprland's answer, asked when the pointer enters or leaves the overlay,
   // used unless a motion (motionSerial_) has come since it was asked
   // (pointerProbeSerial_).
   QFutureWatcher<std::optional<QPoint>> pointerWatcher_;

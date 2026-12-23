@@ -1,6 +1,7 @@
 /** @fileoverview snapMain on Hyprland: the command line, the single-instance
  *  lock, and the capture overlay as a layer surface or a compositor window. */
 #include <QFutureWatcher>
+#include <QPromise>
 #include <QtConcurrent/QtConcurrentRun>
 #include "capture.hpp"
 #include "capture-request.hpp"
@@ -8,6 +9,7 @@
 #include "chrome-theme.hpp"
 #include "cli-path.hpp"
 #include "editor.hpp"
+#include "hyprctl.hpp"
 #include "instance-lock.hpp"
 #include "output-config.hpp"
 #include "overlay-chrome.hpp"
@@ -16,6 +18,7 @@
 #include "pin.hpp"
 #include "pin-file.hpp"
 #include "platform.hpp"
+#include "png.hpp"
 #include "recent-snaps.hpp"
 #include "recording-state.hpp"
 #include "startup-timing.hpp"
@@ -25,7 +28,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QProcess>
+#include <QDeadlineTimer>
 #include <QTimer>
 #include <QApplication>
 
@@ -42,8 +45,15 @@
 #include <QUrl>
 
 #include <csignal>
+#include <expected>
+#include <functional>
+#include <future>
 #include <optional>
+#include <semaphore>
+#include <utility>
 #include <cerrno>
+#include <fontconfig/fontconfig.h>
+#include <malloc.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -80,9 +90,14 @@ public:
       char bytes[32];
       while (::read(fds_[1], bytes, sizeof(bytes)) > 0) {
       }
-      QCoreApplication::quit();
+      if (declines && declines())
+        notifier_->setEnabled(true);
+      else
+        QCoreApplication::quit();
     });
   }
+  /// Whether to go on although asked to quit.
+  std::function<bool()> declines;
 
   ~PosixSignalNotifier() override {
     if (sigintInstalled_)
@@ -111,19 +126,111 @@ private:
   bool sigtermInstalled_ = false;
   QSocketNotifier *notifier_ = nullptr;
 };
-// All compositor IPC runs on a worker, including the pre-map rules. A
-// missing or wedged hyprctl is bounded and never stalls a visible editor.
-QByteArray hyprctlOutput(const QStringList &arguments) {
-  QProcess process;
-  process.start(QStringLiteral("hyprctl"), arguments);
-  if (!process.waitForFinished(500)) {
-    process.kill();
-    process.waitForFinished(500);
-    return {};
+/// Tells when a window has closed, once it is done handling that: a pin may
+/// still ignore the close.
+class CloseWatch final : public QObject {
+public:
+  CloseWatch(QWidget &window, std::function<void()> closed)
+      : QObject(&window), closed_(std::move(closed)) {
+    window.installEventFilter(this);
   }
-  if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0)
-    return {};
-  return process.readAllStandardOutput();
+
+protected:
+  bool eventFilter(QObject *watched, QEvent *event) override {
+    if (event->type() == QEvent::Close)
+      QTimer::singleShot(0, this, [this, window = static_cast<QWidget *>(watched)] {
+        if (!window->isVisible())
+          closed_();
+      });
+    return QObject::eventFilter(watched, event);
+  }
+
+private:
+  std::function<void()> closed_;
+};
+
+// What Hyprland answers, or nothing. Asked on a worker, including the pre-map
+// rules: a wedged compositor is bounded and never stalls a visible editor.
+QByteArray hyprctlOutput(const QStringList &arguments) {
+  return hyprctl(arguments).value_or(QByteArray());
+}
+
+/// Omarchy fades layers in, all but Omasnap's. This one shows the screen it
+/// froze, so it should simply be there: the same rule for Turin. Registered
+/// before the overlay maps, and every time, since a theme reload drops it.
+void showOverlayAtOnce() {
+  hyprctlOutput({QStringLiteral("eval"),
+                 QStringLiteral("hl.layer_rule({ name = \"turin-overlay\", "
+                                "match = { namespace = \"^turin$\" }, "
+                                "no_anim = true, animation = \"none\" })")});
+}
+
+/// The screen as it was when Turin was asked for: the focused monitor, then
+/// its pixels, taken off this thread while Qt starts.
+class ScreenGrab {
+public:
+  using Monitor = std::expected<MonitorInfo, QString>;
+
+  /// Whether it can run before Qt does. Without Hyprland's socket it has to
+  /// start processes, which need Qt.
+  static bool beforeQt() {
+    return !qEnvironmentVariableIsEmpty("HYPRLAND_INSTANCE_SIGNATURE");
+  }
+  /// `includeWindows` as for captureMonitorPixels().
+  void start(bool includeWindows) {
+    if (std::exchange(started_, true))
+      return;
+    pixels_.start();
+    worker_ = QtConcurrent::run([this, includeWindows] {
+      ScreenCapture taken;
+      MonitorInfo monitor;
+      const bool found = probeFocusedMonitor(monitor, taken.error);
+      monitor_.set_value(found ? Monitor(monitor)
+                               : Monitor(std::unexpected(taken.error)));
+      taken.ok = found && captureMonitorPixels(monitor, taken.capture, includeWindows,
+                                               taken.error, [this] { qtConnected_.acquire(); });
+      // Not any sooner: a new rule redraws the screen, and the capture would
+      // wait for the refresh after that.
+      showOverlayAtOnce();
+      pixels_.addResult(std::move(taken));
+      pixels_.finish();
+    });
+  }
+  /// The compositor answers no one while it copies the frame, so the copy
+  /// waits until Qt has connected to it. Not until the overlay is set up: a
+  /// new surface makes the compositor wait for another refresh first.
+  void allowFrame() {
+    if (!std::exchange(allowed_, true))
+      qtConnected_.release();
+  }
+  [[nodiscard]] Monitor monitor() { return monitor_.get_future().get(); }
+  [[nodiscard]] QFuture<ScreenCapture> pixels() const { return pixels_.future(); }
+  ~ScreenGrab() {
+    allowFrame();
+    worker_.waitForFinished();
+  }
+
+private:
+  bool started_ = false;
+  bool allowed_ = false;
+  std::promise<Monitor> monitor_;
+  std::binary_semaphore qtConnected_{0};
+  QPromise<ScreenCapture> pixels_;
+  QFuture<void> worker_;
+};
+
+/// Says why there is no screenshot; the exit code.
+int captureFailed(const QString &error) {
+  qCritical().noquote() << error;
+  sendCaptureNotification(QStringLiteral("Screenshot failed: %1").arg(error));
+  return 1;
+}
+
+/// A full-screen shot that is only copied or saved shows nothing.
+bool instantOutput(const CaptureRequest &request) {
+  return request.captureMode == CaptureEditor::CaptureMode::Fullscreen &&
+         request.quickOutputMode != QuickOutputMode::None &&
+         request.quickOutputMode != QuickOutputMode::CopyAndPreview;
 }
 
 } // namespace
@@ -139,8 +246,67 @@ int snapMain(int argc, char **argv) {
   QCommandLineParser startupParser;
   configureCaptureCommandLine(startupParser, true);
   const bool startupParsed = startupParser.parse(rawArguments);
+  // That one also takes what Qt will have removed by then, and -copy for
+  // --copy. What it alone understands, the parser after Qt decides.
+  QCommandLineParser plainParser;
+  configureCaptureCommandLine(plainParser);
   const bool windowedEditorProcess = startupParsed &&
       windowedEditorRequested(startupParser, loadEditorWindowMode(defaultConfigPath()));
+  // The lock and the screen before Qt: the compositor hands over its next
+  // frame, which takes about as long as starting Qt does. Whatever this
+  // command line gets wrong, the parser below reports.
+  std::expected<CaptureRequest, CaptureRequestError> resolved =
+      std::unexpected(CaptureRequestError{});
+  if (plainParser.parse(rawArguments) && readsTheSameAfterQt(plainParser, rawArguments) &&
+      !plainParser.isSet(QStringLiteral("help")) &&
+      !plainParser.isSet(QStringLiteral("help-all")) &&
+      !plainParser.isSet(QStringLiteral("version")))
+    resolved = resolveCaptureRequest(plainParser);
+  std::optional<QLockFile> instanceLock;
+  // Takes the lock for `wanted`. An exit code when this process ends here.
+  const auto takeLock = [&instanceLock](const CaptureRequest &wanted) -> std::optional<int> {
+    const QString runtime = secureRuntimeDirectory();
+    startupTimingMark("runtime directory ready");
+    if (runtime.isEmpty()) {
+      qCritical() << "Could not create private runtime directory";
+      return 1;
+    }
+    // Separate from the video process's lock: a second capture SIGTERMs
+    // whoever holds this one.
+    instanceLock.emplace(QDir(runtime).filePath(QStringLiteral("capture.lock")));
+    // Every capture, quick output included, dismisses a running overlay
+    // instead of starting a second one: a late capture would otherwise
+    // photograph that overlay. Editing an image always takes over so the
+    // requested editor can open.
+    const InstanceLockResult lockResult = acquireInstanceLock(
+        *instanceLock, wanted.editingImage() ? InstanceMode::EditFile
+                                             : InstanceMode::Capture);
+    startupTimingMark("instance lock acquired");
+    if (lockResult.signalledPid != 0)
+      qInfo().noquote() << QStringLiteral("Asked the running Turin overlay (pid %1) to "
+                                          "quit")
+                               .arg(lockResult.signalledPid);
+    if (!lockResult.proceed) {
+      if (!lockResult.error.isEmpty())
+        qCritical().noquote() << lockResult.error;
+      return lockResult.exitCode;
+    }
+    return std::nullopt;
+  };
+  std::optional<ScreenGrab> screen(std::in_place);
+  if (resolved && !resolved->pin) {
+    if (const auto ended = takeLock(*resolved))
+      return *ended;
+    // Taken before the overlay shows, or the dim overlay is what it takes.
+    if (!resolved->editingImage() && ScreenGrab::beforeQt())
+      screen->start(!instantOutput(*resolved));
+  }
+  // Reading the system's fonts is most of what loading Turin's takes. Qt's
+  // font database picks up what this has read. Not for a command line that
+  // ends here: it would exit in the middle of it.
+  QFuture<void> fonts;
+  if (resolved)
+    fonts = QtConcurrent::run([] { FcInit(); });
   // Window::get below gives only the capture surface a layer-shell role.
   // Dialogs and pinned windows keep Qt's normal xdg-shell integration.
   qunsetenv("QT_WAYLAND_SHELL_INTEGRATION");
@@ -156,6 +322,7 @@ int snapMain(int argc, char **argv) {
   qputenv("QT_QPA_PLATFORMTHEME", "generic");
   QGuiApplication::setDesktopFileName(QStringLiteral("turin"));
   QApplication application(argc, argv);
+  screen->allowFrame();
   startupTimingMark("QApplication constructed");
   // With the external desktop theme bypassed, Qt's default font would be
   // generic "Sans Serif 9"; pin what the theme used to install before any
@@ -176,7 +343,8 @@ int snapMain(int argc, char **argv) {
   // the theme loader's worker thread.
   initializeChromeTheme(chromeMode(), omarchyThemeDirectory());
 
-  auto resolved = resolveCaptureRequest(parser);
+  if (!resolved)
+    resolved = resolveCaptureRequest(parser);
   if (!resolved) {
     qCritical().noquote() << resolved.error().message;
     return resolved.error().exitCode;
@@ -188,41 +356,20 @@ int snapMain(int argc, char **argv) {
     return runPinnedCapture(request.pin->path, request.pin->lifetime);
   application.setApplicationDisplayName(QStringLiteral("Turin"));
   const QString &filePath = request.filePath;
+  // Not taken yet when only Qt could make sense of the command line, which may
+  // carry options of its own.
+  if (!instanceLock)
+    if (const auto ended = takeLock(request))
+      return *ended;
   const QuickOutputMode quickOutputMode = request.quickOutputMode;
   const bool editingImage = request.editingImage();
   CaptureEditor::CaptureMode captureMode = request.captureMode;
   startupTimingMark("options resolved");
+  fonts.waitForFinished();
   if (!loadCaptureFonts())
     return 1;
   startupTimingMark("capture font loaded");
   application.setQuitOnLastWindowClosed(true);
-
-  const QString runtime = secureRuntimeDirectory();
-  startupTimingMark("runtime directory ready");
-  if (runtime.isEmpty()) {
-    qCritical() << "Could not create private runtime directory";
-    return 1;
-  }
-  // Separate from the video process's lock: a second capture SIGTERMs
-  // whoever holds this one.
-  QLockFile instanceLock(
-      QDir(runtime).filePath(QStringLiteral("capture.lock")));
-  // Every capture, quick output included, dismisses a running overlay instead
-  // of starting a second one: a late capture would otherwise photograph that overlay.
-  // Editing an image always takes over so the requested editor can open.
-  const InstanceLockResult lockResult = acquireInstanceLock(
-      instanceLock, editingImage ? InstanceMode::EditFile
-                                 : InstanceMode::Capture);
-  startupTimingMark("instance lock acquired");
-  if (lockResult.signalledPid != 0)
-    qInfo().noquote() << QStringLiteral("Asked the running Turin overlay (pid %1) to "
-                                        "quit")
-                             .arg(lockResult.signalledPid);
-  if (!lockResult.proceed) {
-    if (!lockResult.error.isEmpty())
-      qCritical().noquote() << lockResult.error;
-    return lockResult.exitCode;
-  }
 
   CaptureData capture;
   OperationLog restoredLog;
@@ -256,7 +403,7 @@ int snapMain(int argc, char **argv) {
       QString localFile = QUrl(filePath).toLocalFile();
       if (localFile.isEmpty())
         localFile = filePath;
-      image.load(localFile);
+      image = readImage(localFile);
       if (image.isNull()) {
         qCritical().noquote()
             << QStringLiteral("Could not load image: %1").arg(filePath);
@@ -281,31 +428,21 @@ int snapMain(int argc, char **argv) {
                              .arg(inputName)
                              .arg(image.width())
                              .arg(image.height());
-  } else if (!probeFocusedMonitor(capture.monitor, error)) {
-    qCritical().noquote() << error;
-    sendCaptureNotification(QStringLiteral("Screenshot failed: %1").arg(error));
-    return 1;
+  } else {
+    screen->start(!instantOutput(request));
+    const ScreenGrab::Monitor monitor = screen->monitor();
+    if (!monitor)
+      return captureFailed(monitor.error());
+    // The picker opens on the monitor and shows the pixels once they are in.
+    capture.monitor = *monitor;
   }
-  startupTimingMark(editingImage ? "input image prepared"
-                                 : "focused monitor probed");
+  startupTimingMark(editingImage ? "input image prepared" : "focused monitor probed");
 
-  // Grab the output before the layer exists. ext-image-copy-capture waits for
-  // a composited frame, so mapping the dim overlay first photographs the veil.
-  const bool instantFullscreenOutput =
-      !editingImage && captureMode == CaptureEditor::CaptureMode::Fullscreen &&
-      quickOutputMode != QuickOutputMode::None &&
-      quickOutputMode != QuickOutputMode::CopyAndPreview;
-  if (!editingImage &&
-      !captureMonitorPixels(capture.monitor, capture,
-                            !instantFullscreenOutput, error)) {
-    qCritical().noquote() << error;
-    sendCaptureNotification(QStringLiteral("Screenshot failed: %1").arg(error));
-    return 1;
-  }
-  startupTimingMark(editingImage ? "pixel capture skipped"
-                                 : "monitor pixels captured");
-
-  if (instantFullscreenOutput) {
+  if (!editingImage && instantOutput(request)) {
+    ScreenCapture taken = screen->pixels().result();
+    if (!taken.ok)
+      return captureFailed(taken.error);
+    capture = std::move(taken.capture);
     QString outputError;
     const QSize expectedSize(
         qRound(capture.previewSize.width() * capture.monitor.scale),
@@ -336,28 +473,109 @@ int snapMain(int argc, char **argv) {
   if (!targetScreen)
     targetScreen = QGuiApplication::primaryScreen();
 
-  if (!editingImage) {
-    qInfo().noquote() << QStringLiteral(
-                             "Captured %1 workspace %2 with %3 selectable "
-                             "windows")
-                             .arg(capture.monitor.name)
-                             .arg(capture.monitor.workspaceId)
-                             .arg(capture.windows.size());
-  }
-
+  // A preview outlives the editor in this process: it is a window here rather
+  // than a process of its own, so it need not wait for one to start.
+  std::unique_ptr<QWidget> preview;
   const QSize editingPreview = capture.previewSize;
   // Outlives the editor: a scroll panel still up when it closes hands the
   // keyboard back to the surface as it goes.
   std::unique_ptr<OverlaySurface> overlay;
-  CaptureEditor editor(std::move(capture), captureMode, quickOutputMode,
-                       restoredLog, nullptr,
-                       request.editorWindowMode && !editingImage);
+  auto owned = std::make_unique<CaptureEditor>(std::move(capture), captureMode,
+                                               quickOutputMode, restoredLog, nullptr,
+                                               request.editorWindowMode && !editingImage);
+  CaptureEditor &editor = *owned;
   // A recording that starts while the editor is open (from the video side)
   // must not show any of it: the editor, a chooser, a message box over that.
   // They come back when it ends. The marker may have appeared since the
   // check above, before the watcher.
-  RecordingWatcher recording;
-  const RecordingConcealment concealment(recording);
+  std::optional<RecordingWatcher> recording(std::in_place);
+  std::optional<RecordingConcealment> concealment(std::in_place, *recording);
+  // Either can go first: the preview by its close button while the screenshot
+  // is still being written, or because that failed and the editor is back. The
+  // process ends once both have.
+  bool previewOpen = false;
+  bool editorClosed = false;
+  // A capture that finds the lock taken asks its holder to quit, to dismiss
+  // the picker, and an image to open asks to take its place. Once an area is
+  // picked there is no picker: the screenshot is copied and saved first, and
+  // its preview stays. A capture may ask a moment late, having seen the lock
+  // just before it was let go.
+  bool askedWhileSaving = false;
+  QDeadlineTimer askedLate(0);
+  signalNotifier.declines = [&] {
+    if (!editorClosed && owned->outputting())
+      return askedWhileSaving = true;
+    return previewOpen && !askedLate.hasExpired();
+  };
+  // Nothing came of the wait: make room after all. The shelf has the shot.
+  QObject::connect(&editor, &CaptureEditor::outputFailed, &application,
+                   [&](const QString &failure) {
+    if (!askedWhileSaving)
+      return;
+    sendCaptureNotification(failure);
+    QCoreApplication::quit();
+  });
+  editor.setPreviewOpener([&](const QImage &card) {
+    // Hyprland knows a pin by its exact title, which the app's name would
+    // otherwise follow.
+    const QString name = QApplication::applicationDisplayName();
+    QApplication::setApplicationDisplayName({});
+    // Refused, only the preview goes: the screenshot is still being saved.
+    preview.reset(openPendingPin(card, PinLifetime::Timed,
+                                 [](QWidget &refused) { refused.close(); }));
+    if (!preview) {
+      QApplication::setApplicationDisplayName(name);
+    } else {
+      QApplication::setQuitOnLastWindowClosed(false);
+      previewOpen = true;
+      new CloseWatch(*preview, [&] {
+        previewOpen = false;
+        if (editorClosed)
+          QCoreApplication::quit();
+      });
+    }
+    return preview.get();
+  });
+  // Left with only a preview, which can stay up for days, this process gives
+  // back what the editor held: the lock, so the next capture opens rather than
+  // closes this one (not before the clipboard has this one: they would copy in
+  // either order), and a screen's worth of pixels a few times over.
+  QTimer release;
+  release.setInterval(50);
+  QObject::connect(&editor, &CaptureEditor::closed, &release, [&] {
+    editorClosed = true;
+    if (!previewOpen) {
+      if (preview)
+        QCoreApplication::quit();
+      return;
+    }
+    instanceLock->unlock();
+    askedLate.setRemainingTime(1000);
+    // It outlives the terminal it was started from, as a pin's own process does.
+    ::signal(SIGHUP, SIG_IGN);
+    // The pin conceals itself from recordings.
+    concealment.reset();
+    recording.reset();
+    release.start();
+  });
+  QObject::connect(&release, &QTimer::timeout, &release, [&] {
+    if (!owned->workersIdle())
+      return;
+    release.stop();
+    owned.reset();
+    overlay.reset();
+    screen.reset();
+    ::malloc_trim(0);
+  });
+  if (!editingImage) {
+    QObject::connect(&editor, &CaptureEditor::captureReady, &application,
+                     [](bool ok, const QString &failure) {
+      startupTimingMark("monitor pixels captured");
+      if (!ok)
+        QApplication::exit(captureFailed(failure));
+    }, Qt::SingleShotConnection); // A later one that fails, the editor shows.
+    editor.awaitCapture(captureMode, screen->pixels());
+  }
   editor.setPinDocument(std::move(pinDocument));
   if (request.recordPicker)
     editor.setRecordMode(true);
@@ -465,10 +683,13 @@ int snapMain(int argc, char **argv) {
     const int result = application.exec();
     // The closed editor may still be retaining its recent document. A fresh
     // capture must not mistake that background save for an active overlay.
-    editor.hide();
-    instanceLock.unlock();
+    if (owned)
+      owned->hide();
+    instanceLock->unlock();
     return result;
   }
+  if (editingImage)
+    showOverlayAtOnce();
   editor.setGeometry(targetScreen->geometry());
   overlay = OverlaySurface::attach(editor, targetScreen);
   if (!overlay) {
@@ -476,14 +697,17 @@ int snapMain(int argc, char **argv) {
     return 1;
   }
   editor.setOverlaySurface(overlay.get());
-  OverlayDismissal overlayDismissal(editor);
+  new OverlayDismissal(editor); // the editor's child
   startupTimingMark("layer surface configured");
   editor.show();
   editor.setFocus(Qt::ActiveWindowFocusReason);
   startupTimingMark("show requested; entering event loop");
+  if (!editingImage)
+    editor.prepareFirstPaint();
 
   const int result = application.exec();
-  editor.hide();
-  instanceLock.unlock();
+  if (owned)
+    owned->hide();
+  instanceLock->unlock();
   return result;
 }

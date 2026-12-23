@@ -36,11 +36,16 @@ QImage pinDisplayImage(const QImage &image) {
   const int height = static_cast<int>(std::min(qint64(image.height()),
                                               qint64(image.width()) * 2));
   const QRect crop((image.width() - width) / 2, 0, width, height);
-  const QImage visible = crop == image.rect() ? image : image.copy(crop);
   // Four device pixels per logical pixel, without upscaling small captures.
-  return width <= 800 && height <= 1600
-             ? visible
-             : visible.scaled(800, 1600, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+  if (width <= 800 && height <= 1600)
+    return crop == image.rect() ? image : image.copy(crop);
+  if (image.depth() != 32)
+    return image.copy(crop).scaled(800, 1600, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+  // Its pixels alone: the logical size noted on the capture is not the card's,
+  // and sent it through the slow PNG writer (writePng()).
+  const QImage visible(image.constScanLine(0) + qsizetype(crop.left()) * 4, width, height,
+                       image.bytesPerLine(), image.format());
+  return visible.scaled(800, 1600, Qt::KeepAspectRatio, Qt::SmoothTransformation);
 }
 
 QRect pinVisibleRect(const QRect &rect, const QRect &screen, int margin) {

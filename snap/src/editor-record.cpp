@@ -56,6 +56,8 @@ void CaptureEditor::setRecordMode(bool record) {
                 recordDevices_ = devices;
                 recordChoices_ = choices;
                 recordDevicesListed_ = true;
+                if (!devices.error.isEmpty() && recordMode_)
+                  setStatus(QStringLiteral("%1 · recording without them").arg(devices.error));
                 update();
               },
               Qt::SingleShotConnection);
@@ -394,8 +396,9 @@ void CaptureEditor::startRecording() {
   // The handoff runs on a worker that the destructor drains, so the overlay
   // leaves the screen now, before the video process starts to record it.
   recordHandoffFuture_ = QtConcurrent::run(
-      [request, choices = recordChoices_, handoff = recordHandoff_] {
-        saveRecordChoices(choices);
+      [request, choices = recordChoices_, handoff = recordHandoff_,
+       devicesKnown = recordDevices_.error.isEmpty()] {
+        saveRecordChoices(choices, devicesKnown);
         QString error;
         if (handoff) {
           error = handoff(request);

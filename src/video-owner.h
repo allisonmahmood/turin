@@ -1,5 +1,6 @@
 #pragma once
 #include "video-ipc.h"
+#include "video-server.h"
 #include <QLockFile>
 #include <QObject>
 #include <QSocketNotifier>
@@ -48,5 +49,3 @@ std::optional<QJsonObject> videoCommand(const QStringList &args);
 // Returns this process's exit code, or nothing when no video process answered. A refusal is
 // also shown as a notification, unless the video process shows it itself.
 std::optional<int> forwardToVideoOwner(const QJsonObject &command);
-// The first argument naming a video file, made absolute; empty when there is none.
-QString videoArgument(const QStringList &args);

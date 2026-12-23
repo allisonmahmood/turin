@@ -18,6 +18,7 @@
 #include "overlay-dismissal.hpp"
 #include "platform.hpp"
 #include "platform-traits.hpp"
+#include "png.hpp"
 #include "startup-timing.hpp"
 
 #include <QApplication>
@@ -444,10 +445,10 @@ class PinWindow final : public QWidget {
   friend bool runPinRevealSmoke(QString &error);
   friend bool runPinRecordingSmoke(QString &error);
 public:
-  explicit PinWindow(QImage image, QString path, const QSize &frame,
+  /// Without a `path` the pin waits for one (adopt()).
+  explicit PinWindow(QImage image, const QString &path, const QSize &frame,
                       PinLifetime lifetime = PinLifetime::Persistent)
-      : image_(std::move(image)), expiry_(lifetime == PinLifetime::Persistent),
-        path_(std::move(path)), snapshotFile_(path_) {
+      : image_(std::move(image)), expiry_(lifetime == PinLifetime::Persistent) {
     setWindowTitle(pinhost::uniqueTitle());
     pinhost::configureWindow(*this);
     setAttribute(Qt::WA_ShowWithoutActivating);
@@ -555,6 +556,14 @@ public:
       if (std::exchange(documentReloadPending_, false))
         reloadPinDocument();
     });
+    if (!path.isEmpty())
+      adopt(path);
+  }
+
+  /// Takes the screenshot's file at `path`, which goes when the pin does.
+  void adopt(const QString &path) {
+    path_ = path;
+    snapshotFile_.emplace(path_);
     using DragPayload = QPair<QByteArray, QImage>;
     auto *payload = new QFutureWatcher<DragPayload>(this);
     connect(payload, &QFutureWatcher<DragPayload>::finished, this, [this, payload, path = path_] {
@@ -573,6 +582,14 @@ public:
       return DragPayload{png, image.scaled(256, 256, Qt::KeepAspectRatio,
                                            Qt::SmoothTransformation)};
     }));
+    updateExpiryPause();
+    // Once the caller is through: the editor that hands over the file still
+    // has to close, and Edit would find it open.
+    if (auto action = std::exchange(whenAdopted_, {}))
+      QTimer::singleShot(0, this, [this, action = std::move(action)] {
+        if (!closing_)
+          action();
+      });
   }
 
   void setPlacementSnapshot(const QRect &screen, const QVector<CompositorPin> &pins) {
@@ -705,13 +722,14 @@ public:
     }));
   }
 
-  [[nodiscard]] bool hasPinLock() const { return snapshotFile_.isLocked(); }
+  [[nodiscard]] bool hasPinLock() const { return snapshotFile_ && snapshotFile_->isLocked(); }
   /// Closed, or closing: startup must not show it again.
   [[nodiscard]] bool isClosing() const { return closing_; }
 
 protected:
   void showEvent(QShowEvent *event) override {
     QWidget::showEvent(event);
+    updateExpiryPause();
     expiry_.start();
   }
 
@@ -1111,7 +1129,18 @@ protected:
     watcher->setFuture(QtConcurrent::run(std::move(worker)));
   }
 
+  /// Whether `action` has to wait for the screenshot's file; it runs once that
+  /// is there. The last one asked for is the one that does.
+  bool waitsForFile(std::function<void()> action) {
+    if (snapshotFile_)
+      return false;
+    whenAdopted_ = std::move(action);
+    return true;
+  }
+
   void copyImage() {
+    if (waitsForFile([this] { copyImage(); }))
+      return;
     runAction([path = path_, image = image_] {
       QString error;
       // Internal thumbnails are display-only. Public --pin files may use
@@ -1127,6 +1156,8 @@ protected:
   }
 
   void copyPath() {
+    if (waitsForFile([this] { copyPath(); }))
+      return;
     runAction([path = path_, shared = sharedPath_] {
       QString error;
       const QString saved = sharedPinPath(path, shared, error);
@@ -1137,6 +1168,8 @@ protected:
   }
 
   void revealFile() {
+    if (waitsForFile([this] { revealFile(); }))
+      return;
     runAction([path = path_, shared = sharedPath_] {
       QString error;
       const QString saved = sharedPinPath(path, shared, error);
@@ -1147,6 +1180,8 @@ protected:
   }
 
   void reopenInEditor() {
+    if (waitsForFile([this] { reopenInEditor(); }))
+      return;
     // Take the pin's current screen before copying the document. The
     // pointer can be on another output by the time the editor starts.
     QStringList handoff;
@@ -1189,7 +1224,7 @@ protected:
       QFile file(document->previewPath());
       if (file.open(QIODevice::ReadOnly)) {
         result.png = file.readAll();
-        result.image = QImage::fromData(result.png, "PNG");
+        result.image = readImage(result.png);
         if (!result.image.isNull())
           result.drag = result.image.scaled(256, 256, Qt::KeepAspectRatio,
                                             Qt::SmoothTransformation);
@@ -1236,7 +1271,7 @@ protected:
   // which concealment would only cancel once it showed. A press queued
   // before the card stopped taking input could still get here.
   void beginFileDrag() {
-    if (recording_.recording())
+    if (recording_.recording() || !snapshotFile_)
       return;
     fileDragActive_ = true;
     updateExpiryPause();
@@ -1404,7 +1439,7 @@ private:
   }
 
   void updateExpiryPause() {
-    expiry_.setPaused(closing_ || hovered_ || stackInteracting_ || actionPending_ ||
+    expiry_.setPaused(closing_ || !snapshotFile_ || hovered_ || stackInteracting_ || actionPending_ ||
                       fileDragActive_ || dragWatchTimer_.isActive() ||
                       finishRequested_ || snapPending_ ||
                       recording_.recording());
@@ -1535,7 +1570,9 @@ private:
   bool actionPending_ = false;
   QString path_;
   QString sharedPath_;
-  PinSnapshotFile snapshotFile_;
+  /// None until the screenshot is written, and then what whenAdopted_ awaits.
+  std::optional<PinSnapshotFile> snapshotFile_;
+  std::function<void()> whenAdopted_;
   std::shared_ptr<PinSnapshotFile> pinDocument_;
   QFileSystemWatcher documentFiles_;
   QFutureWatcher<PinPreview> documentWatcher_;
@@ -1575,26 +1612,10 @@ private:
 
 } // namespace
 
-QWidget *openPinnedCapture(const QString &path, PinLifetime lifetime,
-                           std::function<void(QWidget &pin)> onPrepareFailed) {
-  QImage image;
-  {
-    StartupTimingScope timing("load pin display image");
-    if (PinSnapshotFile::isOwnedPath(path))
-      image.load(PinSnapshotFile::thumbnailPath(path));
-    if (image.isNull())
-      image.load(path);
-  }
-  if (image.isNull()) {
-    qWarning("turin: could not load pinned image %s", qUtf8Printable(path));
-    return nullptr;
-  }
-
-  auto pin = std::make_unique<PinWindow>(std::move(image), path, pinFrameSize({}), lifetime);
-  if (!pin->hasPinLock()) {
-    qWarning("turin: could not lock pinned image %s", qUtf8Printable(path));
-    return nullptr;
-  }
+namespace {
+/// Shows `pin` once the desktop's rules are in place, then places it.
+QWidget *present(std::unique_ptr<PinWindow> pin,
+                 std::function<void(QWidget &pin)> onPrepareFailed) {
   PinWindow *window = pin.get();
   auto *settle = new QTimer(window);
   settle->setSingleShot(true);
@@ -1696,6 +1717,45 @@ QWidget *openPinnedCapture(const QString &path, PinLifetime lifetime,
   });
   rules->setFuture(QtConcurrent::run(&pinPool(), pinhost::prepare));
   return pin.release();
+}
+} // namespace
+
+QWidget *openPinnedCapture(const QString &path, PinLifetime lifetime,
+                           std::function<void(QWidget &pin)> onPrepareFailed) {
+  QImage image;
+  {
+    StartupTimingScope timing("load pin display image");
+    if (PinSnapshotFile::isOwnedPath(path))
+      image = readImage(PinSnapshotFile::thumbnailPath(path));
+    if (image.isNull())
+      image = readImage(path);
+  }
+  if (image.isNull()) {
+    qWarning("turin: could not load pinned image %s", qUtf8Printable(path));
+    return nullptr;
+  }
+
+  auto pin = std::make_unique<PinWindow>(std::move(image), path, pinFrameSize({}), lifetime);
+  if (!pin->hasPinLock()) {
+    qWarning("turin: could not lock pinned image %s", qUtf8Printable(path));
+    return nullptr;
+  }
+  return present(std::move(pin), std::move(onPrepareFailed));
+}
+
+QWidget *openPendingPin(const QImage &card, PinLifetime lifetime,
+                        std::function<void(QWidget &pin)> onPrepareFailed) {
+  if (card.isNull())
+    return nullptr;
+  return present(std::make_unique<PinWindow>(card, QString(), pinFrameSize({}), lifetime),
+                 std::move(onPrepareFailed));
+}
+
+void completePendingPin(QWidget *pin, const QString &path) {
+  if (auto *window = dynamic_cast<PinWindow *>(pin); window && !window->isClosing())
+    window->adopt(path);
+  else
+    const PinSnapshotFile discarded(path);
 }
 
 int runPinnedCapture(const QString &path, PinLifetime lifetime) {

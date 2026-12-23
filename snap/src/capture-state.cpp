@@ -49,9 +49,11 @@ RecordChoices loadRecordChoices(const QString &defaultMic) {
   return choices;
 }
 
-void saveRecordChoices(const RecordChoices &choices) {
+void saveRecordChoices(const RecordChoices &choices, bool devicesKnown) {
   QSettings settings(statePath(), QSettings::IniFormat);
-  settings.setValue(QStringLiteral("record/mic"), choices.mic);
-  settings.setValue(QStringLiteral("record/camera"), choices.camera);
+  if (devicesKnown) {
+    settings.setValue(QStringLiteral("record/mic"), choices.mic);
+    settings.setValue(QStringLiteral("record/camera"), choices.camera);
+  }
   settings.setValue(QStringLiteral("record/desktopAudio"), choices.desktopAudio);
 }

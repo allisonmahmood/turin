@@ -1,7 +1,8 @@
 /** @fileoverview Hyprland and Wayland desktop glue behind capture.hpp: the
- *  hyprctl monitor, pointer and window probes, the wl-copy/wl-paste clipboard,
+ *  monitor, pointer and window probes, the wl-copy/wl-paste clipboard,
  *  tesseract OCR and Omarchy's notifications. */
 #include "capture.hpp"
+#include "hyprctl.hpp"
 #include "video-ipc.h"
 #include "png.hpp"
 #include "recording-state.hpp"
@@ -162,42 +163,32 @@ QVector<WindowTarget> parseWindows(const QByteArray &json,
   }
   return result;
 }
+
+bool probeMonitor(MonitorInfo &monitor, QString &error,
+                  std::optional<QPoint> at = std::nullopt) {
+  const auto monitors = hyprctl({QStringLiteral("monitors"), QStringLiteral("-j")}, 10000);
+  if (!monitors) {
+    error = QStringLiteral("Hyprland did not list its monitors");
+    return false;
+  }
+  return parseMonitor(*monitors, monitor, error, at);
+}
 } // namespace
 
 bool probeFocusedMonitor(MonitorInfo &monitor, QString &error) {
   StartupTimingScope timing("hyprctl monitors + parse");
-  const ProcessResult monitors =
-      runProcess(QStringLiteral("hyprctl"),
-                 {QStringLiteral("monitors"), QStringLiteral("-j")});
-  if (!monitors.finished || monitors.exitCode != 0 ||
-      !parseMonitor(monitors.output, monitor, error)) {
-    if (error.isEmpty())
-      error = QString::fromUtf8(monitors.error).trimmed();
-    return false;
-  }
-  return true;
+  return probeMonitor(monitor, error);
 }
 
 bool probeMonitorAt(QPoint at, MonitorInfo &monitor, QString &error) {
-  const ProcessResult monitors =
-      runProcess(QStringLiteral("hyprctl"),
-                 {QStringLiteral("monitors"), QStringLiteral("-j")});
-  if (!monitors.finished || monitors.exitCode != 0 ||
-      !parseMonitor(monitors.output, monitor, error, at)) {
-    if (error.isEmpty())
-      error = QString::fromUtf8(monitors.error).trimmed();
-    return false;
-  }
-  return true;
+  return probeMonitor(monitor, error, at);
 }
 
 std::optional<QPoint> probePointer() {
-  const ProcessResult cursor =
-      runProcess(QStringLiteral("hyprctl"),
-                 {QStringLiteral("cursorpos"), QStringLiteral("-j")}, {}, 2000);
-  const QJsonObject position = QJsonDocument::fromJson(cursor.output).object();
-  if (!cursor.finished || cursor.exitCode != 0 ||
-      !position.contains(QStringLiteral("x")) ||
+  const auto cursor = hyprctl({QStringLiteral("cursorpos"), QStringLiteral("-j")}, 2000);
+  const QJsonObject position =
+      QJsonDocument::fromJson(cursor.value_or(QByteArray())).object();
+  if (!position.contains(QStringLiteral("x")) ||
       !position.contains(QStringLiteral("y")))
     return std::nullopt;
   return QPoint(
@@ -206,7 +197,8 @@ std::optional<QPoint> probePointer() {
 }
 
 bool captureMonitorPixels(const MonitorInfo &monitor, CaptureData &capture,
-                          bool includeWindows, QString &error) {
+                          bool includeWindows, QString &error,
+                          const std::function<void()> &beforeFrame) {
   StartupTimingScope timing("monitor pixels + window discovery");
   capture.monitor = monitor;
   capture.preserveSourceResolution = false;
@@ -216,26 +208,27 @@ bool captureMonitorPixels(const MonitorInfo &monitor, CaptureData &capture,
     return false;
   }
 
-  // Window discovery is independent of the screen grab, so let the hyprctl
-  // round trip overlap the in-process output capture.
-  QProcess clients;
+  // The windows as they are when the capture is asked for. Without them, a
+  // click on one takes the whole monitor, so a slow answer is waited for.
   if (includeWindows) {
-    clients.setProcessChannelMode(QProcess::SeparateChannels);
-    clients.start(QStringLiteral("hyprctl"),
-                  {QStringLiteral("clients"), QStringLiteral("-j")});
-    clients.closeWriteChannel();
-    startupTimingMark("hyprctl clients launched");
+    capture.windows = parseWindows(
+        hyprctl({QStringLiteral("clients"), QStringLiteral("-j")}, 10000)
+            .value_or(QByteArray()),
+        capture.monitor);
+    startupTimingMark("windows listed");
   }
 
   const QString testCapture = qEnvironmentVariable("OMACAP_TEST_CAPTURE");
   if (!testCapture.isEmpty()) {
+    if (beforeFrame)
+      beforeFrame();
     if (!capture.source.load(testCapture)) {
       error = QStringLiteral("Screen capture failed: could not load test "
                              "capture %1")
                   .arg(testCapture);
       return false;
     }
-  } else if (!captureOutputSurface(monitor, capture.source, error)) {
+  } else if (!captureOutputSurface(monitor, capture.source, error, beforeFrame)) {
     if (!error.startsWith(QStringLiteral("Screen capture failed:")))
       error = QStringLiteral("Screen capture failed: %1").arg(error);
     return false;
@@ -243,15 +236,6 @@ bool captureMonitorPixels(const MonitorInfo &monitor, CaptureData &capture,
   startupTimingMark("output pixels available");
 
   capture.previewSize = geometry.size();
-
-  if (includeWindows) {
-    if (!clients.waitForFinished(10000))
-      clients.kill();
-    else if (clients.exitCode() == 0)
-      capture.windows =
-          parseWindows(clients.readAllStandardOutput(), capture.monitor);
-    startupTimingMark("hyprctl clients collected");
-  }
   return true;
 }
 
@@ -308,7 +292,7 @@ bool loadClipboardImage(QImage &image, QString &error) {
       continue;
     }
     receivedImageData = true;
-    image = QImage::fromData(pasted.output);
+    image = readImage(pasted.output);
     if (!image.isNull())
       return true;
   }
@@ -340,9 +324,8 @@ bool copyPngFileToClipboard(const QString &path, QString &error) {
 }
 
 bool copyImageToClipboard(const QImage &image, QString &error) {
-  QByteArray png;
-  QBuffer buffer(&png);
-  if (!buffer.open(QIODevice::WriteOnly) || !writePng(image, buffer)) {
+  const QByteArray png = encodePng(image);
+  if (png.isEmpty()) {
     error = QStringLiteral("Could not encode screenshot as PNG");
     return false;
   }
@@ -363,9 +346,8 @@ bool copyTextToClipboard(const QString &text, QString &error) {
 }
 
 QString recognizeText(const QImage &image, QString &error) {
-  QByteArray payload;
-  QBuffer buffer(&payload);
-  if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "PNG")) {
+  const QByteArray payload = encodePng(image);
+  if (payload.isEmpty()) {
     error = QStringLiteral("Could not prepare image for OCR");
     return {};
   }

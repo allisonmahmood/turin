@@ -3,6 +3,7 @@
 
 #include <QString>
 #include <memory>
+#include <utility>
 
 struct OperationLog;
 /** Tracks a pinned snapshot while its window is open. */
@@ -30,6 +31,26 @@ private:
   QString path_;
   int fd_ = -1;
   bool preserve_ = false;
+};
+
+/** A snapshot written for a pin that has not taken it yet. If none does, as when
+ *  the process is told to quit first, it is removed with this. */
+class UnclaimedPinSnapshot {
+public:
+  explicit UnclaimedPinSnapshot(QString path) : path_(std::move(path)) {}
+  ~UnclaimedPinSnapshot() {
+    if (!path_.isEmpty())
+      const PinSnapshotFile discarded(path_);
+  }
+
+  UnclaimedPinSnapshot(const UnclaimedPinSnapshot &) = delete;
+  UnclaimedPinSnapshot &operator=(const UnclaimedPinSnapshot &) = delete;
+
+  /// The path, for a pin that removes the file from here on.
+  [[nodiscard]] QString claim() { return std::exchange(path_, {}); }
+
+private:
+  QString path_;
 };
 
 /** Private, editable copy of a pin. Call on a worker; user files stay untouched. */

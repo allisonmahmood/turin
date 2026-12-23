@@ -23,7 +23,13 @@ On Omarchy, Turin runs alongside the system Omasnap. They keep separate settings
 | Config | `~/.config/omasnap/omasnap.conf` | `~/.config/omacap/omacap.conf` ([settings](../README.md#files-and-settings)) |
 | Environment | `OMASNAP_*` | `OMACAP_*`; `OMARCHY_SCREENSHOT_DIR` is honoured after `[output] directory` |
 | Default filename | `screenshot-{date}_{time}-{app}` | `turin-{date}_{time}-{app}` |
-| Self-spawns, notification "Click to edit" | `omasnap` | this executable |
+| Self-spawns, notification "Click to edit" | `omasnap` | this executable (a fresh capture's preview is not a spawn) |
+
+### Speed
+
+Turin captures the screen while Qt starts, shows the preview from the capturing process,
+and writes and reads PNGs on every core. See [From the key press to the
+preview](../docs/architecture.md#from-the-key-press-to-the-preview).
 
 ### Interface themes
 

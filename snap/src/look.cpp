@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <mutex>
 
 CaptureLook CaptureLook::plain() {
   CaptureLook look;
@@ -141,10 +142,50 @@ void paintCardShadow(QPainter &painter, const QRectF &card, qreal strength,
   painter.restore();
 }
 
+/// Whether every pixel of `image` in `rows` is opaque. Its formats are 32-bit
+/// ones with alpha on top.
+bool opaqueRows(const QImage &image, int top, int bottom) {
+  if (!image.hasAlphaChannel())
+    return true;
+  if (image.format() != QImage::Format_ARGB32_Premultiplied &&
+      image.format() != QImage::Format_ARGB32)
+    return false;
+  for (int y = top; y < bottom; ++y) {
+    const auto *row = reinterpret_cast<const QRgb *>(image.constScanLine(y));
+    QRgb all = 0xFF000000U;
+    for (int x = 0; x < image.width(); ++x)
+      all &= row[x];
+    if (all != 0xFF000000U)
+      return false;
+  }
+  return true;
+}
+
+/// The part of `visible` the card covers completely: none unless it is opaque
+/// there and lies on whole pixels at its own size.
+QRegion hiddenByCard(const CaptureLayout &layout, const CaptureLook &look,
+                     const QRectF &cardRect, const QImage &card,
+                     const QSizeF &scale, const QRect &visible) {
+  const QRect frame = cardRect.toRect();
+  if (card.isNull() || look.cardOpacity() < 1.0 || QRectF(frame) != cardRect ||
+      frame.size() != card.size())
+    return {};
+  const int top = std::max(visible.top(), frame.top()) - frame.top();
+  const int bottom = std::min(visible.bottom(), frame.bottom()) + 1 - frame.top();
+  if (top >= bottom || !opaqueRows(card, top, bottom))
+    return {};
+  // Everything but the squares its rounded corners lie in.
+  const int corner = static_cast<int>(std::ceil(
+      layout.radius * std::max(scale.width(), scale.height()))) + 1;
+  return (QRegion(frame.adjusted(corner, 1, -corner, -1)) +
+          frame.adjusted(1, corner, -1, -corner)) & visible;
+}
+
 /// `picture` reduced by halves until it is no more than twice `needed`, so a
 /// cover-fit draw never minifies by more than 2× (bilinear sampling aliases
-/// past that). The last few levels are cached per thread: every editor
-/// repaint draws the canvas and the toolbar's swatch, at different levels.
+/// past that). The last few levels are cached: every editor repaint draws the
+/// canvas and the toolbar's swatch, at different levels, and an export's
+/// threads all draw one.
 QImage pictureLevel(const QImage &picture, const QSizeF &needed) {
   if (needed.isEmpty())
     return picture;
@@ -161,7 +202,9 @@ QImage pictureLevel(const QImage &picture, const QSizeF &needed) {
     int level;
     QImage image;
   };
-  thread_local QList<Level> cached;
+  static std::mutex mutex;
+  static QList<Level> cached;
+  const std::scoped_lock lock(mutex);
   for (qsizetype index = 0; index < cached.size(); ++index) {
     if (cached.at(index).key == picture.cacheKey() &&
         cached.at(index).level == level) {
@@ -236,9 +279,16 @@ void paintCaptureBase(QPainter &painter, const CaptureLayout &layout,
   painter.save();
   painter.setRenderHint(QPainter::Antialiasing, true);
   painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+  const QRect visible =
+      painter.deviceTransform().inverted().mapRect(QRectF(painter.window())).toAlignedRect();
   if (layout.backdrop) {
     painter.save();
     painter.setClipRect(canvas, Qt::IntersectClip);
+    // Most of the backdrop is behind the screenshot: skip what an opaque one
+    // hides.
+    if (const QRegion hidden = hiddenByCard(layout, look, cardRect, card, scale, visible);
+        !hidden.isEmpty())
+      painter.setClipRegion(QRegion(visible) - hidden, Qt::IntersectClip);
     paintCaptureBackground(painter, canvas, look.backdrop, picture, look.color);
     painter.restore();
   }

@@ -47,7 +47,7 @@ private:
 /// nothing about the window changes, so a dialog waiting in exec(), such as
 /// Save As's overwrite question, keeps waiting, and one closed meanwhile
 /// stays closed. `self` conceals itself, if given: a pin stays mapped where
-/// it is and paints nothing.
+/// it is and paints nothing. No other concealment in the process touches it.
 class RecordingConcealment final : public QObject {
   Q_OBJECT
 public:

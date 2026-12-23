@@ -67,8 +67,16 @@ wait_for() {
     elapsed=$((elapsed+1))
   done
 }
+# The app, not the process it may have started to get text recognition ready.
+running() {
+  local pid
+  for pid in $(pgrep -x Turin); do
+    [[ $(ps -o args= -p "$pid") == *--warm-text-recognition* ]] || echo "$pid"
+  done
+}
 wait_for grep -q "GET /Turin-$version-arm64.dmg" "$work/http.log"
-old=$(pgrep -x Turin)
+old=$(running)
+[[ $old =~ ^[0-9]+$ ]]
 sleep 6
 test "$(plutil -extract CFBundleVersion raw -o - "$plist")" = 0.1.0
 # Opening an image must not prompt. The normal launch after Sparkle installs
@@ -79,8 +87,8 @@ if offered; then echo "Offered Open at Login during an editor request" >&2; exit
 "$exe"
 relaunched() {
   local pid
-  pid=$(pgrep -x Turin) || return 1
-  [[ $pid != "$old" ]] && cmp -s "$plist" dist/Turin.app/Contents/Info.plist
+  pid=$(running)
+  [[ $pid =~ ^[0-9]+$ && $pid != "$old" ]] && cmp -s "$plist" dist/Turin.app/Contents/Info.plist
 }
 wait_for relaunched
 wait_for offered
@@ -88,5 +96,5 @@ wait_for offered
 "$exe" --editor window --file "$work/example.png"
 "$exe"
 codesign --verify --strict --deep "$app"
-kill "$(pgrep -x Turin)"
+kill "$(running)"
 echo "Sparkle installed and relaunched Turin $version after the editor closed."

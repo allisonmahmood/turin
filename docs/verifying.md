@@ -21,7 +21,7 @@ Match the change to its row and run the proof before calling it done. CI runs th
 | Change touches | Proof |
 | --- | --- |
 | `scripts/capture.py`, `src/recorder*`, `src/recording-*` | Desktop. The encoder, the portal and Hyprland's answers are all outside CI. |
-| `src/exporter.cpp`, `src/background-blur.*`, `models/` | Tests, plus `tests/packaged-export.sh` on the packaged binary (CI does this). Desktop if the OpenGL setup changed. |
+| `src/exporter.cpp`, `src/export-*`, `src/background-blur.*`, `models/` | Tests, plus `tests/packaged-export.sh` on the packaged binary (CI does this). Desktop if the OpenGL setup changed. |
 | `packaging/`, `CMakeLists.txt`, a new dependency | CI's fresh-container install. A dependency missing from `PKGBUILD.in` only shows there. |
 | `snap/`, the picker, the screenshot editor | `build/snap/omasnap-smoke`. Desktop if the picker's pointer, monitor or layer-surface handling changed: `tests/picker-nested.sh` runs it on two monitors in the nested Hyprland. The picker on a real session is checked by hand. |
 | `qml/`, the video editor | Tests: the preview is compared with the export. |

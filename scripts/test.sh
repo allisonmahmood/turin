@@ -5,7 +5,7 @@ mkdir -p "$repo/tests/out"
 "$repo/scripts/build.sh"
 cd "$repo"
 # Omasnap-derived capture and screenshot editor checks.
-(cd "$repo/build/snap" && QT_QPA_PLATFORM=offscreen ./omasnap-smoke)
+(cd "$repo/build/snap" && QT_QPA_PLATFORM=offscreen QT_FORCE_STDERR_LOGGING=1 ./omasnap-smoke)
 # Exports from an earlier run must never satisfy an assertion after a failed export.
 rm -f -- "$repo/tests/out/"{delayed-export.mp4,demo.mp4,demo60.mp4,demo.gif,cancelled.mp4,after-cancel.mp4,portal-export.mp4,metrics30.json,metrics60.json,studio.png}
 /usr/bin/python "$repo/tests/make-sync-fixture.py"

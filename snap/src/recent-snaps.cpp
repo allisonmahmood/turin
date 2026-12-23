@@ -4,6 +4,7 @@
 #include "backdrop-assets.hpp"
 #include "capture.hpp"
 #include "capture-state.hpp"
+#include "parallel.hpp"
 #include "platform-traits.hpp"
 #include "startup-timing.hpp"
 
@@ -101,7 +102,7 @@ QVector<RecentSnap> listRecentSnaps(bool loadThumbnails) {
       continue;
     }
     if (loadThumbnails) {
-      snap.thumbnail.load(snap.thumbPath);
+      snap.thumbnail = readImage(snap.thumbPath);
       if (snap.thumbnail.isNull())
         continue;
     }
@@ -180,31 +181,35 @@ bool RecentSnapWriter::record(const QImage &source, const OperationLog &log,
   const RecentSnap snap = snapForStem(dir, stem + suffix);
 
   // Publish the thumbnail last: readers never see a half-written document.
-  // Keep the previous entry until its replacement is completely ready.
-  QSaveFile sourceFile(snap.sourcePath);
-  sourceFile.setDirectWriteFallback(false);
-  if (!sourceFile.open(QIODevice::WriteOnly) ||
-      !sourceFile.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner) ||
-      !writePng(source, sourceFile) || !sourceFile.commit()) {
-    error = QStringLiteral("Could not write recent capture source: %1")
-                .arg(sourceFile.errorString());
-    return false;
-  }
-  if (!saveOperationLog(operationLogPath(snap.sourcePath), savedLog, error)) {
-    removeRecentSnap(snap);
-    return false;
-  }
-  const QImage thumb = rendered.scaled(kRecentThumbEdge, kRecentThumbEdge,
-                                       Qt::KeepAspectRatio,
-                                       Qt::SmoothTransformation);
+  // Keep the previous entry until its replacement is completely ready. Each
+  // file waits for the disk, so they are written side by side.
   QSaveFile thumbFile(snap.thumbPath);
-  thumbFile.setDirectWriteFallback(false);
-  if (!thumbFile.open(QIODevice::WriteOnly) ||
-      !thumbFile.setPermissions(QFileDevice::ReadOwner |
-                                QFileDevice::WriteOwner) ||
-      !writePng(thumb, thumbFile)) {
-    error = QStringLiteral("Could not write recent capture thumbnail: %1")
-                .arg(thumbFile.errorString());
+  const auto writeImage = [](QSaveFile &file, const QImage &image) {
+    file.setDirectWriteFallback(false);
+    return file.open(QIODevice::WriteOnly) &&
+           file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner) &&
+           writePng(image, file);
+  };
+  QStringList errors(3);
+  inParallel(3, [&, failures = errors.data()](int part) {
+    if (part == 0) {
+      QSaveFile sourceFile(snap.sourcePath);
+      if (!writeImage(sourceFile, source) || !sourceFile.commit())
+        failures[part] = QStringLiteral("Could not write recent capture source: %1")
+                             .arg(sourceFile.errorString());
+    } else if (part == 1) {
+      static_cast<void>(saveOperationLog(operationLogPath(snap.sourcePath), savedLog,
+                                         failures[part]));
+    } else if (!writeImage(thumbFile, rendered.scaled(kRecentThumbEdge, kRecentThumbEdge,
+                                                      Qt::KeepAspectRatio,
+                                                      Qt::SmoothTransformation))) {
+      failures[part] = QStringLiteral("Could not write recent capture thumbnail: %1")
+                           .arg(thumbFile.errorString());
+    }
+  });
+  if (const auto failed = std::ranges::find_if_not(errors, &QString::isEmpty);
+      failed != errors.end()) {
+    error = *failed;
     removeRecentSnap(snap);
     return false;
   }

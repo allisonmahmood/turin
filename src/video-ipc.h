@@ -2,12 +2,9 @@
 #include <QDateTime>
 #include <QJsonObject>
 #include <QList>
-#include <QObject>
 #include <QString>
-#include <functional>
+#include <QStringList>
 #include <optional>
-
-class QLocalServer;
 
 // The video process owns recording, the post-recording card and the video editor. Other
 // turin processes talk to it over a local socket: one JSON object per line, and exactly
@@ -78,21 +75,5 @@ std::optional<QJsonObject> askVideoOwner(const QJsonObject &command, int timeout
 // How long to wait for a command that may first ask the user about unsaved edits.
 constexpr int answerTimeoutMs = 120000;
 
-// Listens on videoOwnerSocketPath() and hands each framed command to a handler, which must
-// call `reply` exactly once (now or later).
-class VideoOwnerServer : public QObject {
-    Q_OBJECT
-  public:
-    using Reply = std::function<void(const QJsonObject &)>;
-    explicit VideoOwnerServer(QObject *parent = nullptr);
-    // Call only while holding the video lock: it removes a stale socket first.
-    bool listen();
-    // Stops accepting connections and removes the socket.
-    void close();
-    QString errorString() const;
-  signals:
-    void command(const QJsonObject &command, const VideoOwnerServer::Reply &reply);
-
-  private:
-    QLocalServer *server;
-};
+// The first argument naming a video file, made absolute; empty when there is none.
+QString videoArgument(const QStringList &args);

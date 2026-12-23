@@ -19,6 +19,7 @@
 #include <QRect>
 #include <QRectF>
 #include <QString>
+#include <QTemporaryFile>
 #include <QVector>
 
 class QFont;
@@ -166,25 +167,33 @@ enum class AnnotationLayer { Redaction, Default };
                                        TextFont textFont = TextFont::Neucha);
 /**
  * Discovers the focused monitor (name, geometry, scale). Fast: only one
- * `hyprctl monitors` call. Safe to call on the main thread to position the
+ * question to Hyprland. Safe to call on the main thread to position the
  * overlay after the pixel capture has already produced a frozen frame.
  */
 [[nodiscard]] bool probeFocusedMonitor(MonitorInfo &monitor, QString &error);
 /** The monitor containing `at`, in Hyprland's layout coordinates. Like
- *  probeFocusedMonitor(), one `hyprctl monitors` call. */
+ *  probeFocusedMonitor(), one question to Hyprland. */
 [[nodiscard]] bool probeMonitorAt(QPoint at, MonitorInfo &monitor, QString &error);
-/** The pointer in Hyprland's layout coordinates, from `hyprctl cursorpos`.
- *  Spawns a process: keep it off the main thread. */
+/** The pointer in Hyprland's layout coordinates, asked of Hyprland, which may
+ *  be busy with a frame: keep it off the main thread. */
 [[nodiscard]] std::optional<QPoint> probePointer();
 /**
  * Captures the focused monitor's pixels onto the given monitor, and its window
- * list when `includeWindows` is set. Window discovery runs alongside the screen
- * grab, so callers that never show the overlay should skip it. Pure I/O and
- * image work (no GUI objects): safe on any thread.
+ * list when `includeWindows` is set, which callers that never show the overlay
+ * should skip. Pure I/O and image work (no GUI objects): safe on any thread.
+ * `beforeFrame` runs once everything is ready, just before the pixels are
+ * asked for, and may wait.
  */
 [[nodiscard]] bool captureMonitorPixels(const MonitorInfo &monitor,
                                         CaptureData &capture,
-                                        bool includeWindows, QString &error);
+                                        bool includeWindows, QString &error,
+                                        const std::function<void()> &beforeFrame = {});
+/** What a capture made on another thread came to. */
+struct ScreenCapture {
+  bool ok = false;
+  CaptureData capture;
+  QString error;
+};
 /** Convenience: probes the focused monitor, then captures its pixels. */
 [[nodiscard]] bool captureFocusedMonitor(CaptureData &capture,
                                          bool includeWindows, QString &error);
@@ -266,14 +275,15 @@ private:
   std::unique_ptr<State> state_;
 };
 
+/** `monitor`'s next frame. `beforeFrame` as for captureMonitorPixels(). */
 [[nodiscard]] bool captureOutputSurface(const MonitorInfo &monitor,
-                                        QImage &image, QString &error);
+                                        QImage &image, QString &error,
+                                        const std::function<void()> &beforeFrame = {});
 [[nodiscard]] QString operationLogPath(const QString &imagePath);
 [[nodiscard]] bool saveOperationLog(const QString &path, const OperationLog &log,
                                     QString &error);
 [[nodiscard]] bool loadOperationLog(const QString &path, OperationLog &log,
                                     QString &error);
-[[nodiscard]] QString temporaryExportPath();
 /** Restore a document's logical size from its operation log or, for flattened
  *  exports, its PNG metadata. Untagged images use their pixel dimensions. */
 void describeFileCapture(CaptureData &capture, QImage image,
@@ -396,14 +406,27 @@ QImage applyRedactionsScaled(QImage image, const QVector<Annotation> &redactions
                               QString &error,
                               QFileDevice::Permissions permissions = {});
 /**
- * Moves a finished export into the screenshots directory as
- * `turin-<yyyy-MM-dd_HH-mm-ss>[-<appSlug>].png`. The date leads so the
- * folder always sorts chronologically. The private snapshot becomes a file
- * for sharing, with the umask's permissions.
+ * A finished PNG on its way into the screenshots directory. It is written there
+ * out of sight, so that whatever may still fail can do so before publish()
+ * names it `turin-<yyyy-MM-dd_HH-mm-ss>[-<appSlug>].png`: other programs watch
+ * that folder, and a file they have seen is no longer Turin's to take back. The
+ * date leads so the folder always sorts chronologically. Without publish() the
+ * file goes with this.
  */
-[[nodiscard]] QString moveSnapshotToScreenshots(const QString &sourcePath,
-                                                QString &error,
-                                                const QString &appSlug = {});
+class StagedScreenshot final {
+public:
+  explicit StagedScreenshot(const QByteArray &png, const QString &appSlug = {});
+  /// The screenshot's path, or empty with `error` set.
+  [[nodiscard]] QString publish(QString &error);
+
+private:
+  QString appSlug_;
+  QTemporaryFile file_;
+  QString error_;
+};
+/** Stages a PNG and publishes it at once. */
+[[nodiscard]] QString savePngToScreenshots(const QByteArray &png, QString &error,
+                                           const QString &appSlug = {});
 /** Saves an already-rendered PNG without consuming the live pin's source,
  *  with the umask's permissions. */
 [[nodiscard]] QString copySnapshotToScreenshots(const QString &sourcePath,
@@ -436,14 +459,23 @@ bool removeEditorHandoff(const QString &path, const QString &token);
                                       const QSize &logicalSize, QString &error,
                                       const QString &recentId = {},
                                       const QString &savedPath = {});
-/** Saves and launches a private pin, optionally copying the same PNG first.
- *  Call on a worker: encoding, clipboard verification and process launch block.
- *  Returns the owned snapshot path, or removes it on failure. */
+/** A finished screenshot, for a pin to show. */
+struct PinnedCapture {
+  /// Flattened, with its logical size noted in it (setPngLogicalSize()).
+  QByteArray png;
+  /// What the pin's process shows first (pinDisplayImage()); none for a pin
+  /// that is up already.
+  QImage card = {};
+  QSize logicalSize = {};
+  QString recentId = {};
+  /// The user's own file of it, if it was saved.
+  QString savedPath = {};
+};
+/** Writes a private snapshot of `capture` and launches a pin on it. Call on a
+ *  worker. Returns the snapshot's path, or removes it on failure. */
 [[nodiscard]] QString launchPinnedCapture(
-    const QImage &image, const QSize &logicalSize, bool copy,
-    PinLifetime lifetime, QString &error,
-    const std::function<bool(const QString &, const QStringList &)> &launcher = {},
-    const QString &recentId = {}, const QString &savedPath = {});
+    const PinnedCapture &capture, PinLifetime lifetime, QString &error,
+    const std::function<bool(const QString &, const QStringList &)> &launcher = {});
 /** Atomically writes a lossless PNG into the private runtime directory. */
 [[nodiscard]] bool saveTemporarySnapshot(const QImage &image, QString path,
                                          QString &error);

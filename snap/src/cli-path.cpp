@@ -9,6 +9,8 @@
 #include <QFileInfo>
 #include <QUrl>
 
+#include <algorithm>
+
 QString resolveLocalImagePath(const QString &target) {
   if (target.isEmpty())
     return {};
@@ -26,6 +28,16 @@ QString resolveLocalImagePath(const QString &target) {
 
   const QFileInfo file(path);
   return file.isFile() ? file.absoluteFilePath() : QString{};
+}
+
+bool readsTheSameAfterQt(const QCommandLineParser &parsed, const QStringList &arguments) {
+  const QStringList known = parsed.optionNames();
+  return std::ranges::none_of(arguments.sliced(1), [&known](const QString &argument) {
+    if (!argument.startsWith(QLatin1Char('-')))
+      return false;
+    const qsizetype dashes = argument.startsWith(QLatin1String("--")) ? 2 : 1;
+    return !known.contains(argument.sliced(dashes).section(QLatin1Char('='), 0, 0));
+  });
 }
 
 void configureCaptureCommandLine(QCommandLineParser &parser, bool beforeQt) {

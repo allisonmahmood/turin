@@ -30,4 +30,6 @@ void setRememberLooks(bool remember);
 /// Choices from the last recording; nothing remembered means the default
 /// microphone (`defaultMic`), no camera and no desktop audio.
 [[nodiscard]] RecordChoices loadRecordChoices(const QString &defaultMic = {});
-void saveRecordChoices(const RecordChoices &choices);
+/// Without `devicesKnown` the remembered microphone and camera stay: recording
+/// without them because they could not be listed is no choice.
+void saveRecordChoices(const RecordChoices &choices, bool devicesKnown = true);

@@ -51,6 +51,15 @@ bool checkRequestBuilding(QString &error) {
     error = QStringLiteral("Missing record devices were not replaced");
     return false;
   }
+  const RecordChoices before = loadRecordChoices();
+  saveRecordChoices(choices);
+  saveRecordChoices({.desktopAudio = false}, false);
+  const RecordChoices after = loadRecordChoices();
+  saveRecordChoices(before);
+  if (after.mic != choices.mic || after.camera != choices.camera || after.desktopAudio) {
+    error = QStringLiteral("Devices that could not be listed were forgotten");
+    return false;
+  }
   return true;
 }
 

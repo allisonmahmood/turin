@@ -13,7 +13,8 @@ From `CMakeLists.txt`, this is the entire list:
 | **Qt6** (Concurrent, Core, Gui, Test, Widgets) 6.8+ | Everything: windowing, painting, the editor UI, the worker-pool threading model ([threading.md](threading.md)), the test harness |
 | **LayerShellQt** | Layer-shell surfaces (the capture overlay and editor) |
 | **wayland-client** (pkg-config) | Raw protocol client code (`ext-image-copy-capture`, `zwlr_virtual_pointer_v1`) that LayerShellQt/QtWayland don't expose |
-| **libdeflate** (pkg-config) | Fast lossless PNG compression and CRCs for 8-bit screenshots; avoids seconds of Qt/zlib encoding before a 6K preview can appear |
+| **libdeflate** (pkg-config) | PNG checksums, and decompressing the PNGs Turin wrote on every core (below) |
+| **fontconfig** (pkg-config) | Reading the system's fonts while Qt starts, which waits for it otherwise. Qt links it already |
 | **wayland-scanner** + protocol XML | Generates the C bindings for the above at build time; not a runtime dependency |
 
 That's it. No JSON library (Qt's `QJsonDocument` handles `hyprctl -j`
@@ -23,17 +24,19 @@ no general config-file parser beyond `QSettings` (used for the one optional INI
 file — see below). The theme adapter reads a bounded scalar subset of Omarchy's
 TOML color files with Qt; it adds no parser library.
 
-`src/png.cpp` writes ordinary 8-bit RGB/RGBA PNGs using libdeflate at level 1.
-On a captured 6K desktop, Qt's default PNG encoding took about 3 seconds;
-even its fastest compressed setting took about 700 ms. Libdeflate brought
-compression to about 150 ms with identical decoded pixels and similar file
-size. It earns its dependency by removing that capture-to-preview delay.
-The fast encoder also writes Omasnap's small logical-size PNG text field, so
+`src/png.cpp` writes ordinary 8-bit RGB/RGBA PNGs a strip of rows at a time, on
+every core: `src/strip-deflate.cpp` compresses each strip on its own, which
+libdeflate cannot do (it only ends a stream) and zlib does at half the speed.
+A framed 6K desktop takes about 20 ms where libdeflate's level 1 on one core
+took 230 ms, and Qt's default about 3 seconds, and the files are smaller than
+libdeflate's. The pixels are identical. Turin reads those files back the same
+way, with libdeflate decompressing the strips; a `tuRN` chunk says where they
+are, and any other PNG is Qt's to read. libdeflate also supplies the checksums.
+The encoder also writes Omasnap's small logical-size PNG text field, so
 standalone captures reopen at their original display size without resampling.
-Qt still reads every image and writes images with profiles/other text/offset metadata,
-high-bit-depth formats, and captures exceeding the encoder's 128 MiB filtered
-buffer budget. Those use Qt's streaming writer at zlib level 1. PNG DPI metadata
-is preserved on both paths. No quality or compression setting is exposed.
+Qt writes images with profiles/other text/offset metadata and high-bit-depth
+formats, at zlib level 1. PNG DPI metadata is preserved on both paths. No
+quality or compression setting is exposed.
 
 ## Runtime: external processes, not libraries
 
@@ -47,7 +50,7 @@ no user-visible benefit.
 
 | Process | Used for | Required? |
 |---|---|---|
-| `hyprctl` | Monitor/window discovery (`-j` JSON), floating pin placement, natural-scroll policy query | Yes — see [platform-scope.md](platform-scope.md) |
+| Hyprland's request socket (`hyprctl.hpp`) | Monitor/window discovery (JSON), floating pin placement, natural-scroll policy query. What `hyprctl` asks, without a process for each question; `hyprctl` itself stands in without `$HYPRLAND_INSTANCE_SIGNATURE`, as in the tests | Yes — see [platform-scope.md](platform-scope.md) |
 | `wl-copy` / `wl-paste` | Writing PNG/text to the Wayland clipboard, and verifying the write | Yes |
 | `xdg-open` | Opening a screenshot's containing folder in the default file browser | For Show in folder |
 | `xdg-mime` / `busctl` | Resolve the default folder application and ask it to select the screenshot with `FileManager1.ShowItems` | Optional — falls back to `xdg-open` |

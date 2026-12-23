@@ -10,6 +10,7 @@
 #include "recent-snaps.hpp"
 #include "stroke-smoothing.hpp"
 #include "output-config.hpp"
+#include "parallel.hpp"
 #include "startup-timing.hpp"
 
 #include <QBuffer>
@@ -31,13 +32,16 @@
 #include <QRandomGenerator>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QScopeGuard>
 #include <QStandardPaths>
+#include <QTemporaryFile>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
 #include <cmath>
+#include <cstring>
 #include <fcntl.h>
 #include <numbers>
 #include <optional>
@@ -1039,6 +1043,49 @@ bool captureFocusedMonitor(CaptureData &capture, bool includeWindows,
   return captureMonitorPixels(capture.monitor, capture, includeWindows, error);
 }
 
+namespace {
+/// Runs `work(top, bottom)` over all rows of a `size` picture, a band at a
+/// time on every core. A band fits a core's cache, so painting it in layers
+/// does not go through main memory for each one.
+template <typename Work> void inBands(const QSize &size, Work work) {
+  constexpr qsizetype bandBytes = 384 * 1024;
+  const int height = size.height();
+  const int rows = std::max<int>(16, bandBytes / (qsizetype(size.width()) * 4));
+  const int bands = std::max(1, height / rows);
+  inParallel(bands, [&](int band) {
+    work(static_cast<int>(qint64(height) * band / bands),
+         static_cast<int>(qint64(height) * (band + 1) / bands));
+  });
+}
+
+/// `area` of `source`, premultiplied. It borrows the pixels of a source that
+/// already is, so it must not outlive it; changing it copies them first.
+QImage cropPremultiplied(const QImage &source, const QRect &area) {
+  constexpr QImage::Format format = QImage::Format_ARGB32_Premultiplied;
+  const auto borrowed = [&](int top, int bottom) {
+    return QImage(source.constScanLine(area.top() + top) +
+                      qsizetype(area.left()) * source.depth() / 8,
+                  area.width(), bottom - top, source.bytesPerLine(), source.format());
+  };
+  if (source.format() == format)
+    return borrowed(0, area.height());
+  if (source.depth() != 32)
+    return source.copy(area).convertToFormat(format);
+  QImage converted(area.size(), format);
+  if (converted.isNull())
+    return {};
+  uchar *const pixels = converted.bits();
+  const qsizetype stride = converted.bytesPerLine();
+  inBands(area.size(), [&](int top, int bottom) {
+    const QImage rows = borrowed(top, bottom).convertToFormat(format);
+    for (int row = top; row < bottom; ++row)
+      std::memcpy(pixels + stride * row, rows.constScanLine(row - top),
+                  static_cast<std::size_t>(stride));
+  });
+  return converted;
+}
+} // namespace
+
 QImage renderCapture(const CaptureData &capture, const QRectF &selection,
                      const QVector<Annotation> &annotations,
                      const CaptureLook &look, CanvasBoundaryMode boundaryMode,
@@ -1047,8 +1094,7 @@ QImage renderCapture(const CaptureData &capture, const QRectF &selection,
   if (pixels.isEmpty())
     return {};
 
-  QImage cropped = capture.source.copy(pixels).convertToFormat(
-      QImage::Format_ARGB32_Premultiplied);
+  QImage cropped = cropPremultiplied(capture.source, pixels);
   const qreal sourceScaleX =
       capture.source.width() / static_cast<qreal>(capture.previewSize.width());
   const qreal sourceScaleY =
@@ -1101,16 +1147,25 @@ QImage renderCapture(const CaptureData &capture, const QRectF &selection,
   QImage output(cropped.width() + growLeft + growRight,
                 cropped.height() + growTop + growBottom,
                 QImage::Format_ARGB32_Premultiplied);
-  output.fill(Qt::transparent);
-
-  QPainter painter(&output);
-  painter.setRenderHints(QPainter::Antialiasing |
-                         QPainter::SmoothPixmapTransform |
-                         QPainter::TextAntialiasing);
-  paintCaptureBase(painter, layout, look, picture, output.rect(),
-                   QRectF(growLeft, growTop, cropped.width(), cropped.height()),
-                   cropped, outputScale);
-  painter.end();
+  if (output.isNull())
+    return {};
+  // The base touches every pixel, so each core paints a band of rows as if
+  // it were the whole: whole-pixel offsets change nothing in them.
+  uchar *const outputPixels = output.bits();
+  inBands(output.size(), [&](int top, int bottom) {
+    QImage rows(outputPixels + qsizetype(top) * output.bytesPerLine(),
+                output.width(), bottom - top, output.bytesPerLine(),
+                output.format());
+    rows.fill(Qt::transparent);
+    QPainter painter(&rows);
+    painter.setRenderHints(QPainter::Antialiasing |
+                           QPainter::SmoothPixmapTransform |
+                           QPainter::TextAntialiasing);
+    painter.translate(0, -top);
+    paintCaptureBase(painter, layout, look, picture, output.rect(),
+                     QRectF(growLeft, growTop, cropped.width(), cropped.height()),
+                     cropped, outputScale);
+  });
 
   const bool hasSpotlight = std::any_of(
       annotations.cbegin(), annotations.cend(), [](const Annotation &item) {
@@ -1119,6 +1174,10 @@ QImage renderCapture(const CaptureData &capture, const QRectF &selection,
   // A spotlight samples the fully composed canvas. Avoid detaching/copying
   // the whole output for the common case where annotations only paint over
   // it, and never copy an image while a painter is active on that device.
+  if (annotations.isEmpty()) {
+    setPngLogicalSize(output, renderedCaptureLogicalSize(capture, output.size()));
+    return output;
+  }
   const QImage layerSource = hasSpotlight ? output.copy() : cropped;
   const QRectF layerBounds = hasSpotlight ? canvas : sourceFrame;
   QPainter layerPainter(&output);
@@ -1195,59 +1254,30 @@ bool quickOutput(QImage image, QuickOutputMode mode, QString &error,
       return false;
     qWarning().noquote() << recentError;
   }
+  // Encoded before the last check, so a cancel that lands mid-encode still
+  // keeps this capture off the clipboard.
+  const QByteArray png = encodePng(image);
+  if (png.isEmpty()) {
+    error = QStringLiteral("Could not encode screenshot as PNG");
+    return false;
+  }
+  if (stopped())
+    return false;
+  const bool copies = mode != QuickOutputMode::Save;
+  if (copies && !copyPngToClipboard(png, error))
+    return false;
   if (mode == QuickOutputMode::Copy) {
-    // Encode before the last check, so a cancel that lands mid-encode still
-    // keeps this capture off the clipboard.
-    QByteArray png;
-    QBuffer buffer(&png);
-    if (!buffer.open(QIODevice::WriteOnly) || !writePng(image, buffer)) {
-      error = QStringLiteral("Could not encode screenshot as PNG");
-      return false;
-    }
-    if (stopped() || !copyPngToClipboard(png, error))
-      return false;
     sendCaptureNotification(QStringLiteral("Screenshot copied to clipboard"));
     return true;
   }
-  // This request's own staging file: a cancelled one removes only its own.
-  const QString path = temporarySnapshotPath();
-  if (path.isEmpty() || !saveTemporarySnapshot(image, path, error))
+  if (stopped())
     return false;
-
-  if (mode == QuickOutputMode::Copy || mode == QuickOutputMode::Both) {
-    StartupTimingScope timing("copy PNG to clipboard");
-    // Read the staged bytes before the last check, so a cancel that lands
-    // mid-read still keeps this capture off the clipboard.
-    QFile staged(path);
-    const QByteArray png =
-        staged.open(QIODevice::ReadOnly) ? staged.readAll() : QByteArray();
-    if (png.isEmpty())
-      error = QStringLiteral("Could not read screenshot snapshot: %1").arg(path);
-    if (png.isEmpty() || stopped() || !copyPngToClipboard(png, error)) {
-      QFile::remove(path);
-      return false;
-    }
-  }
-  if (mode == QuickOutputMode::Save || mode == QuickOutputMode::Both) {
-    if (stopped()) {
-      QFile::remove(path);
-      return false;
-    }
-    const QString saved = moveSnapshotToScreenshots(path, error);
-    if (saved.isEmpty()) {
-      // No later request reuses this name, so nothing would overwrite it.
-      QFile::remove(path);
-      return false;
-    }
-    if (mode == QuickOutputMode::Save)
-      sendCaptureNotification(QStringLiteral("Screenshot saved"), saved);
-    else
-      sendCaptureNotification(QStringLiteral("Screenshot saved and copied"),
-                              saved);
-  } else {
-    QFile::remove(path);
-    sendCaptureNotification(QStringLiteral("Screenshot copied to clipboard"));
-  }
+  const QString saved = savePngToScreenshots(png, error);
+  if (saved.isEmpty())
+    return false;
+  sendCaptureNotification(copies ? QStringLiteral("Screenshot saved and copied")
+                                 : QStringLiteral("Screenshot saved"),
+                          saved);
   return true;
 }
 
@@ -1315,20 +1345,38 @@ QString shareScreenshot(const QString &path) {
 }
 } // namespace
 
-QString moveSnapshotToScreenshots(const QString &sourcePath, QString &error,
-                                  const QString &appSlug) {
-  const QString targetPath = screenshotTargetPath(error, appSlug);
+StagedScreenshot::StagedScreenshot(const QByteArray &png, const QString &appSlug)
+    : appSlug_(appSlug) {
+  const QString targetPath = screenshotTargetPath(error_, appSlug);
+  if (targetPath.isEmpty())
+    return;
+  // In the same directory, so that publishing it is only a rename.
+  file_.setFileTemplate(
+      QFileInfo(targetPath).dir().filePath(QStringLiteral(".turin-XXXXXX.part")));
+  if (!file_.open() || file_.write(png) != png.size() || !file_.flush())
+    error_ = QStringLiteral("Could not save screenshot to %1: %2")
+                 .arg(targetPath, file_.errorString());
+}
+
+QString StagedScreenshot::publish(QString &error) {
+  error = error_;
+  // Named now: another screenshot may have taken the name since.
+  const QString targetPath =
+      error_.isEmpty() ? screenshotTargetPath(error, appSlug_) : QString();
   if (targetPath.isEmpty())
     return {};
-  if (QFile::rename(sourcePath, targetPath))
-    return shareScreenshot(targetPath);
-  if (QFile::copy(sourcePath, targetPath)) {
-    QFile::remove(sourcePath);
-    return shareScreenshot(targetPath);
+  if (!file_.rename(targetPath)) {
+    error = QStringLiteral("Could not save screenshot to %1: %2")
+                .arg(targetPath, file_.errorString());
+    return {};
   }
-  error = QStringLiteral("Could not move screenshot snapshot to: %1")
-              .arg(targetPath);
-  return {};
+  file_.setAutoRemove(false);
+  return shareScreenshot(targetPath);
+}
+
+QString savePngToScreenshots(const QByteArray &png, QString &error,
+                             const QString &appSlug) {
+  return StagedScreenshot(png, appSlug).publish(error);
 }
 
 QString copySnapshotToScreenshots(const QString &sourcePath, QString &error) {
@@ -1351,13 +1399,6 @@ QString temporarySnapshotPath() {
                          .arg(QCoreApplication::applicationPid())
                          .arg(nonce, 8, 16, QChar('0'))
                          .arg(++serial));
-}
-
-QString temporaryExportPath() {
-  return runtimePath(QStringLiteral("export-%1-%2.png")
-                         .arg(QCoreApplication::applicationPid())
-                         .arg(QRandomGenerator::global()->generate64(), 16, 16,
-                              QChar('0')));
 }
 
 QString operationLogPath(const QString &imagePath) {
@@ -1497,46 +1538,63 @@ bool savePinnedSnapshot(QImage image, const QString &path,
 }
 
 QString launchPinnedCapture(
-    const QImage &image, const QSize &logicalSize, bool copy,
-    PinLifetime lifetime, QString &error,
-    const std::function<bool(const QString &, const QStringList &)> &launcher,
-    const QString &recentId, const QString &savedPath) {
+    const PinnedCapture &capture, PinLifetime lifetime, QString &error,
+    const std::function<bool(const QString &, const QStringList &)> &launcher) {
   StartupTimingScope timing("prepare and launch pin");
+  if (capture.png.isEmpty()) {
+    error = QStringLiteral("Could not prepare screenshot snapshot");
+    return {};
+  }
   prunePinnedSnapshots();
   const QString path = pinnedSnapshotPath(1);
   if (path.isEmpty()) {
     error = QStringLiteral("Could not create private runtime directory");
     return {};
   }
-  if (!savePinnedSnapshot(image, path, logicalSize, error, recentId, savedPath))
-    return {};
-  const auto cleanup = [&] {
+  bool prepared = false;
+  const auto cleanup = qScopeGuard([&] {
+    if (prepared)
+      return;
     QFile::remove(path);
     QFile::remove(operationLogPath(path));
     QFile::remove(PinSnapshotFile::thumbnailPath(path));
-  };
-  // The child only needs card-sized pixels to map its first frame. Its
+  });
+  // Private, like the directory it is in. No one knows its name until the pin
+  // does, so it needs no renaming into place.
+  QFile snapshot(path);
+  if (!snapshot.open(QIODevice::WriteOnly,
+                     QFileDevice::ReadOwner | QFileDevice::WriteOwner) ||
+      snapshot.write(capture.png) != capture.png.size() || !snapshot.flush()) {
+    error = QStringLiteral("Could not prepare the preview: %1").arg(snapshot.errorString());
+    return {};
+  }
+  snapshot.close();
+  // The snapshot holds device pixels; the sidecar records the logical size
+  // the capture was presented at, so a later edit of the pin reconstructs the
+  // scale instead of opening the image blown up.
+  OperationLog sidecar;
+  sidecar.previewSize = capture.logicalSize;
+  sidecar.recentId = capture.recentId;
+  if (!capture.savedPath.isEmpty())
+    sidecar.savedPath = QFileInfo(capture.savedPath).absoluteFilePath();
+  if (!capture.logicalSize.isEmpty() &&
+      !saveOperationLog(operationLogPath(path), sidecar, error))
+    return {};
+  // A pin's process only needs card-sized pixels to map its first frame. Its
   // clipboard, file sharing, and editor still use the full-resolution PNG.
-  if (!saveTemporarySnapshot(pinDisplayImage(image),
-                             PinSnapshotFile::thumbnailPath(path), error)) {
-    cleanup();
+  if (!capture.card.isNull() &&
+      !saveTemporarySnapshot(capture.card, PinSnapshotFile::thumbnailPath(path), error))
     return {};
-  }
-  if (copy && !copyPngFileToClipboard(path, error)) {
-    cleanup();
-    return {};
-  }
   const QStringList arguments{lifetime == PinLifetime::Timed
                                   ? QStringLiteral("--preview") : QStringLiteral("--pin"), path};
   // Only an injected launcher needs the program: launchTurin() finds its
   // own, so a worker using it never touches QCoreApplication.
   if (!(launcher ? launcher(QCoreApplication::applicationFilePath(), arguments)
                  : launchTurin(arguments))) {
-    cleanup();
-    error = copy ? QStringLiteral("Screenshot copied, but could not start pinned capture")
-                 : QStringLiteral("Could not start pinned capture");
+    error = QStringLiteral("Could not start pinned capture");
     return {};
   }
+  prepared = true;
   return path;
 }
 

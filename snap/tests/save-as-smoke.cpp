@@ -1,6 +1,7 @@
 /** @fileoverview Save As atomically exports PNG and returns a saved preview. */
 #include "save-as-smoke.hpp"
 #include "capture.hpp"
+#include "png.hpp"
 #include "editor.hpp"
 #include "recent-snaps.hpp"
 #include "pin-file.hpp"
@@ -114,7 +115,7 @@ bool runSaveAsSmoke(QString &error) {
   {
     const QByteArray previousScreenshots = qgetenv("OMACAP_SCREENSHOT_DIR");
     qputenv("OMACAP_SCREENSHOT_DIR", directory.path().toUtf8());
-    // The move reads the real config path; keep the developer's out of it.
+    // Saving reads the real config path; keep the developer's out of it.
     QStandardPaths::setTestModeEnabled(true);
     const auto restoreScreenshots = qScopeGuard([&] {
       QStandardPaths::setTestModeEnabled(false);
@@ -122,10 +123,10 @@ bool runSaveAsSmoke(QString &error) {
           ? qunsetenv("OMACAP_SCREENSHOT_DIR")
           : qputenv("OMACAP_SCREENSHOT_DIR", previousScreenshots);
     });
-    const QString quick = moveSnapshotToScreenshots(snapshot, error);
+    const QString quick = savePngToScreenshots(encodePng(original), error);
     const auto removeQuick = qScopeGuard([&] { QFile::remove(quick); });
     if (quick.isEmpty() || mode(quick) != (0666 & ~mask)) {
-      error = QStringLiteral("A quick save kept its snapshot's private permissions");
+      error = QStringLiteral("A quick save had private permissions");
       return false;
     }
   }

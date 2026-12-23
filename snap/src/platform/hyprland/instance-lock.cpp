@@ -11,7 +11,9 @@
 
 namespace {
 /** How long a starting editor waits for the running instance to let go. */
-constexpr int kHandoverTimeoutMs = 2000;
+/// Long enough for the one in the way to finish copying its screenshot, which
+/// tries twice, five seconds each to copy and to check.
+constexpr int kHandoverTimeoutMs = 25000;
 /** Poll interval while waiting for the lock file to disappear. */
 constexpr int kHandoverPollMs = 20;
 

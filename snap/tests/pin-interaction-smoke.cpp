@@ -368,6 +368,26 @@ bool runPinRecordingSmoke(QString &error) {
     return false;
   }
 
+  // Another window's concealment, as an editor's in the same process, leaves a
+  // pin alone: gone before the recording ends, it could not bring it back.
+  {
+    pin.show();
+    if (!writeMarker(QCoreApplication::applicationPid()) || !settles(true)) {
+      error = QStringLiteral("A pin did not notice a recording");
+      return false;
+    }
+    {
+      const RecordingWatcher watcher;
+      const RecordingConcealment editors(watcher);
+    }
+    QFile::remove(recordingMarkerPath());
+    if (!settles(false) || pin.testAttribute(Qt::WA_DontShowOnScreen) || !painted()) {
+      error = QStringLiteral("Another window's concealment kept a pin hidden");
+      return false;
+    }
+    pin.hide();
+  }
+
   // A marker left by a process that is gone is ignored.
   QProcess finished;
   finished.start(QStringLiteral("/bin/true"));

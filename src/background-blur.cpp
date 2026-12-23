@@ -1,10 +1,13 @@
 #include "background-blur.h"
 #include <QFile>
 #include <QLibrary>
+#include <QThread>
+#include <QtConcurrent/QtConcurrentRun>
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <stdexcept>
+#include <utility>
 #define ORT_API_MANUAL_INIT
 #include <onnxruntime_cxx_api.h>
 namespace {
@@ -76,7 +79,16 @@ struct BackgroundBlur::Model {
         input = session.GetInputNameAllocated(0, allocator).get();
         output = session.GetOutputNameAllocated(0, allocator).get();
     }
+    static std::unique_ptr<Model> load() {
+        try {
+            return std::make_unique<Model>();
+        } catch (const Ort::Exception &e) {
+            throw std::runtime_error(std::string("Could not find the person in the camera: ") +
+                                     e.what());
+        }
+    }
     // How much of each pixel of a side×side RGB image (0 to 1) is a person, from 0 to 1.
+    // Any number of threads at once.
     std::vector<float> run(std::vector<float> &pixels) {
         const std::array<int64_t, 4> shape{1, side, side, 3};
         const auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
@@ -95,6 +107,44 @@ BackgroundBlur::~BackgroundBlur() = default;
 void BackgroundBlur::reset() {
     previous.clear();
 }
+BackgroundBlur::Person BackgroundBlur::find(Model &model, const QImage &frame) {
+    const QImage scaled = frame.scaled(side, side, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+                              .convertToFormat(QImage::Format_RGB888);
+    std::vector<float> pixels(size_t(side) * side * 3);
+    for (int y = 0; y < side; y++) {
+        const uchar *line = scaled.constScanLine(y);
+        for (int x = 0; x < side * 3; x++)
+            pixels[size_t(y) * side * 3 + x] = line[x] / 255.f;
+    }
+    try {
+        return model.run(pixels);
+    } catch (const Ort::Exception &e) {
+        throw std::runtime_error(std::string("Could not find the person in the camera: ") +
+                                 e.what());
+    }
+}
+// The model decides each frame alone, so where it is unsure (hair, a hand) its answer
+// flickers. There, lean on the last frame's; where it is sure, take the new one.
+void BackgroundBlur::steady(Person &person, const Person &before) {
+    if (before.size() != person.size())
+        return;
+    for (size_t i = 0; i < person.size(); i++) {
+        const float unsure = 1 - std::abs(person[i] - .5f) * 2;
+        person[i] += (before[i] - person[i]) * .7f * unsure;
+    }
+}
+QImage BackgroundBlur::maskOf(const Person &person) {
+    QImage mask(side, side, QImage::Format_Grayscale8);
+    for (int y = 0; y < side; y++) {
+        uchar *line = mask.scanLine(y);
+        for (int x = 0; x < side; x++) {
+            // A narrow, smooth edge between the background and the person.
+            const float t = std::clamp((person[size_t(y) * side + x] - .25f) * 2, 0.f, 1.f);
+            line[x] = uchar(std::lround(t * t * (3 - 2 * t) * 255));
+        }
+    }
+    return mask;
+}
 QImage BackgroundBlur::apply(const QImage &frame, double amount) {
     if (amount <= 0 || frame.isNull()) {
         reset(); // frames that pass unblurred break the sequence
@@ -102,43 +152,41 @@ QImage BackgroundBlur::apply(const QImage &frame, double amount) {
     }
     if (frame == lastFrame)
         return blend(frame, lastMask, amount);
-    try {
-        if (!model)
-            model = std::make_unique<Model>();
-        const QImage scaled =
-            frame.scaled(side, side, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
-                .convertToFormat(QImage::Format_RGB888);
-        std::vector<float> pixels(size_t(side) * side * 3);
-        for (int y = 0; y < side; y++) {
-            const uchar *line = scaled.constScanLine(y);
-            for (int x = 0; x < side * 3; x++)
-                pixels[size_t(y) * side * 3 + x] = line[x] / 255.f;
-        }
-        std::vector<float> person = model->run(pixels);
-        // The model decides each frame alone, so where it is unsure (hair, a hand) its answer
-        // flickers. There, lean on the last frame's; where it is sure, take the new one.
-        if (previous.size() == person.size())
-            for (size_t i = 0; i < person.size(); i++) {
-                const float unsure = 1 - std::abs(person[i] - .5f) * 2;
-                person[i] += (previous[i] - person[i]) * .7f * unsure;
+    if (!model)
+        model = Model::load();
+    Person person = find(*model, frame);
+    steady(person, previous);
+    previous = std::move(person);
+    lastFrame = frame;
+    lastMask = maskOf(previous);
+    return blend(frame, lastMask, amount);
+}
+BlurAhead::BlurAhead(double amount) : amount(amount) {
+    // More would only wait: the frames of a run are steadied one after another.
+    pool.setMaxThreadCount(std::clamp(QThread::idealThreadCount() - 2, 1, 8));
+}
+BlurAhead::~BlurAhead() = default;
+QFuture<QImage> BlurAhead::apply(const QImage &frame) {
+    if (amount <= 0)
+        return QtFuture::makeReadyValueFuture(frame);
+    if (!model)
+        model = BackgroundBlur::Model::load();
+    auto found = std::make_shared<std::promise<BackgroundBlur::Person>>();
+    // The pool starts frames in order, so the one waited for is never behind this one.
+    return QtConcurrent::run(
+        &pool, [this, frame, found, before = std::exchange(before, found->get_future().share())] {
+            BackgroundBlur::Person person;
+            try {
+                person = BackgroundBlur::find(*model, frame);
+                if (before.valid())
+                    BackgroundBlur::steady(person, before.get());
+                found->set_value(person);
+            } catch (...) {
+                found->set_exception(std::current_exception());
+                throw;
             }
-        QImage mask(side, side, QImage::Format_Grayscale8);
-        for (int y = 0; y < side; y++) {
-            uchar *line = mask.scanLine(y);
-            for (int x = 0; x < side; x++) {
-                // A narrow, smooth edge between the background and the person.
-                const float t = std::clamp((person[size_t(y) * side + x] - .25f) * 2, 0.f, 1.f);
-                line[x] = uchar(std::lround(t * t * (3 - 2 * t) * 255));
-            }
-        }
-        previous = std::move(person);
-        lastFrame = frame;
-        lastMask = mask;
-        return blend(frame, mask, amount);
-    } catch (const Ort::Exception &e) {
-        throw std::runtime_error(std::string("Could not find the person in the camera: ") +
-                                 e.what());
-    }
+            return BackgroundBlur::blend(frame, BackgroundBlur::maskOf(person), amount);
+        });
 }
 QImage BackgroundBlur::blend(const QImage &frame, const QImage &mask, double amount) {
     QImage sharp = frame.convertToFormat(QImage::Format_RGBX8888);

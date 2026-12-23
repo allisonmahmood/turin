@@ -283,8 +283,11 @@ bool createShmBuffer(CaptureState &state, QString &error) {
   state.bufferHeight = state.height;
   state.bufferFormat = state.format;
 
+  // Whole large pages, for madvise() below.
+  constexpr std::size_t largePage = std::size_t(2) << 20;
   const std::size_t stride = static_cast<std::size_t>(state.bufferWidth) * 4;
-  state.memorySize = stride * state.bufferHeight;
+  state.memorySize =
+      (stride * state.bufferHeight + largePage - 1) / largePage * largePage;
   if (state.memorySize >
       static_cast<std::size_t>(std::numeric_limits<int32_t>::max())) {
     error = QStringLiteral("Surface capture buffer is too large");
@@ -309,9 +312,12 @@ bool createShmBuffer(CaptureState &state, QString &error) {
     error = QStringLiteral("Could not map surface capture memory");
     return false;
   }
-  // A newly extended shm object reads as zero, and the first frame is captured
-  // with full-buffer damage. Pre-clearing here only faults and writes every
-  // page once before the compositor immediately overwrites it.
+  // The compositor answers no one while it copies a frame, and creating the
+  // buffer's pages as it goes took it as long as the copy itself. Create them
+  // here, in large pages where the kernel gives them. Both are hints: without
+  // them the capture is only slower.
+  static_cast<void>(::madvise(state.memory, state.memorySize, MADV_HUGEPAGE));
+  static_cast<void>(::madvise(state.memory, state.memorySize, MADV_POPULATE_WRITE));
 
   state.pool = wl_shm_create_pool(state.shm, state.fd,
                                   static_cast<int32_t>(state.memorySize));
@@ -501,9 +507,12 @@ static bool captureCurrentSource(CaptureState &state, QImage &image, QString &er
                           const QString &stoppedError,
                           const QString &failedError,
                           const QString &decodeError,
-                          const QString &transformError) {
+                          const QString &transformError,
+                          const std::function<void()> &beforeFrame) {
   if (!openCaptureSession(state, error, stoppedError))
     return false;
+  if (beforeFrame)
+    beforeFrame();
   if (!captureFrame(state, error, 2000)) {
     if (state.stopped)
       error = stoppedError;
@@ -548,7 +557,8 @@ static bool connectOutputCaptureDisplay(CaptureState &state, QString &error) {
 }
 
 bool captureOutputSurface(const MonitorInfo &monitor, QImage &image,
-                          QString &error) {
+                          QString &error,
+                          const std::function<void()> &beforeFrame) {
   StartupTimingScope timing("native output capture total");
   if (monitor.name.isEmpty()) {
     error = QStringLiteral("Focused monitor has no output name");
@@ -576,7 +586,8 @@ bool captureOutputSurface(const MonitorInfo &monitor, QImage &image,
       QStringLiteral("Compositor stopped native output capture"),
       QStringLiteral("Compositor could not capture the focused output"),
       QStringLiteral("Could not decode native output capture"),
-      QStringLiteral("Unsupported transform in native output capture"));
+      QStringLiteral("Unsupported transform in native output capture"),
+      beforeFrame);
 }
 
 struct OutputCapture::State : capture_detail::CaptureState {};

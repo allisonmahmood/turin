@@ -7,9 +7,10 @@
 # its own, away from the layout's origin and at different scales, and removed at the end.
 # The picker must open on the output under the pointer and stay there, move when the pointer
 # goes to the other one, and find a pointer that left before its overlay appeared. The first
-# two have broken without Turin changing: what Hyprland sends
-# an overlay about a pointer on another monitor, and what Qt reports for a pointer entering
-# one, are outside every other test.
+# two have broken without Turin changing: what Hyprland sends an overlay about a pointer on
+# another monitor, and what Qt reports for a pointer entering one, are outside every other test.
+# Neither a usage error, a second capture nor an image opened while the first capture is still
+# being copied may take what that one has.
 set -euo pipefail
 state=$(realpath -- "${1:?the nested Hyprland state directory}")
 turin=$(realpath -- "${2:?a turin binary}")
@@ -55,12 +56,14 @@ overlay_on() {
   hyprctl layers -j | jq -r 'to_entries[] | select([.value.levels[][] | .namespace] | index("turin")) | .key' | paste -sd,
 }
 
-# The picker's own hyprctl: the real one, which, armed, moves the pointer to PICKER-B once the
+# For the check that arms it, the picker asks this hyprctl rather than Hyprland's socket, as it
+# does without an instance signature: the real one, which moves the pointer to PICKER-B once the
 # picker has asked for its monitor and before it gets the answer.
 real=$(command -v hyprctl)
 mkdir "$run/bin"
 cat >"$run/bin/hyprctl" <<WRAPPER
 #!/bin/sh
+export HYPRLAND_INSTANCE_SIGNATURE='$instance'
 answer=\$("$real" "\$@") || exit \$?
 if [ "\$1" = monitors ] && [ -e "$run/armed" ]; then
   rm "$run/armed"
@@ -69,8 +72,9 @@ fi
 printf '%s\n' "\$answer"
 WRAPPER
 chmod +x "$run/bin/hyprctl"
+asking=("HYPRLAND_INSTANCE_SIGNATURE=$instance")
 open_capture() {
-  env PATH="$run/bin:$PATH" XDG_CONFIG_HOME="$run/config" XDG_DATA_HOME="$run/data" XDG_STATE_HOME="$run/state" \
+  env "${asking[@]}" XDG_CONFIG_HOME="$run/config" XDG_DATA_HOME="$run/data" XDG_STATE_HOME="$run/state" \
     XDG_CACHE_HOME="$run/cache" TMPDIR="$run/tmp" OMACAP_RUNTIME_DIR="$run/runtime" \
     QT_QPA_PLATFORM=wayland "$turin" "$@" >"$run/log" 2>&1 &
   picker=$!
@@ -110,7 +114,9 @@ kill "$picker"
 wait "$picker" 2>/dev/null || true
 pointer_to 2500 600
 touch "$run/armed"
+asking=(-u HYPRLAND_INSTANCE_SIGNATURE "PATH=$run/bin:$PATH")
 open_capture
+asking=("HYPRLAND_INSTANCE_SIGNATURE=$instance")
 lands_on PICKER-A ||
   { echo "FAIL: chosen with the pointer on PICKER-A, the picker opened on: $(overlay_on)" >&2; sed 's/^/  /' "$run/log" >&2; exit 1; }
 [[ ! -e $run/armed && $(cat "$run/moved") == ok && $(hyprctl cursorpos) == "4200, 800" ]] ||
@@ -119,11 +125,83 @@ lands_on PICKER-B ||
   { echo "FAIL: the pointer left for PICKER-B before the overlay appeared, the picker is on: $(overlay_on)" >&2; sed 's/^/  /' "$run/log" >&2; exit 1; }
 echo "The picker found a pointer that left before its overlay appeared."
 
+# A command line Turin does not understand, or that asks for help, is no second capture, which
+# would close the picker.
+turin_here() {
+  env "${asking[@]}" XDG_CONFIG_HOME="$run/config" XDG_DATA_HOME="$run/data" XDG_STATE_HOME="$run/state" \
+    XDG_CACHE_HOME="$run/cache" TMPDIR="$run/tmp" OMACAP_RUNTIME_DIR="$run/runtime" \
+    QT_QPA_PLATFORM=wayland "$turin" "$@" >"$run/second.log" 2>&1
+}
+for usage in -copy '--file -qdebug'; do
+  # shellcheck disable=SC2086 # two arguments
+  ! turin_here $usage || { echo "FAIL: turin $usage is no usage error" >&2; exit 1; }
+done
+turin_here --help-all
+sleep 0.3
+[[ $(overlay_on) == PICKER-B ]] ||
+  { echo "FAIL: a usage error or --help-all closed the picker" >&2; exit 1; }
+echo "A usage error and --help-all left the picker open."
+
+# A second capture while the first is still being copied: there is no picker to close any more,
+# and the preview, the clipboard and the file are the first one's to finish.
+kill "$picker"
+wait "$picker" 2>/dev/null || true
+pointer_to 2500 600
+cat >"$run/bin/wl-copy" <<WRAPPER
+#!/bin/sh
+sleep 2.5
+exec "$(command -v wl-copy)" "\$@"
+WRAPPER
+chmod +x "$run/bin/wl-copy"
+asking=("HYPRLAND_INSTANCE_SIGNATURE=$instance" "PATH=$run/bin:$PATH")
+open_capture fullscreen
+previewed() { hyprctl clients -j | jq -e --argjson pid "$picker" 'any(.[]; .pid == $pid and .mapped)' >/dev/null; }
+saved() { compgen -G "$run/pictures/Screenshots/*.png" >/dev/null; }
+for _ in $(seq 60); do
+  previewed && break
+  sleep 0.05
+done
+previewed && ! saved ||
+  { echo "FAIL: no preview ahead of a slow copy" >&2; sed 's/^/  /' "$run/log" >&2; exit 1; }
+turin_here
+for _ in $(seq 100); do
+  saved && break
+  sleep 0.05
+done
+sleep 0.5
+saved && previewed && [[ -z $(overlay_on) ]] ||
+  { echo "FAIL: a second capture took the first one's preview or file" >&2; sed 's/^/  /' "$run/log" >&2; exit 1; }
+echo "A second capture during a slow copy left the first one's preview and file."
+
+# An image to open takes the capture's place, once that has been copied and saved.
+kill "$picker"
+wait "$picker" 2>/dev/null || true
+rm -f "$run/pictures/Screenshots/"*.png
+printf 'P3\n1 1\n255\n32 64 128\n' >"$run/test.ppm"
+open_capture fullscreen
+first=$picker
+for _ in $(seq 60); do
+  previewed && break
+  sleep 0.05
+done
+open_capture "$run/test.ppm"
+editor=$picker
+picker=$first
+for _ in $(seq 120); do
+  [[ -n $(overlay_on) ]] && saved && break
+  sleep 0.05
+done
+[[ -n $(overlay_on) ]] && saved && previewed ||
+  { echo "FAIL: an image opened during a slow copy lost the image, the preview or the file" >&2; sed 's/^/  /' "$run/log" >&2; exit 1; }
+kill "$editor"
+wait "$editor" 2>/dev/null || true
+asking=("HYPRLAND_INSTANCE_SIGNATURE=$instance")
+echo "An image opened during a slow copy waited for it, and the preview stayed."
+
 # Exercise the real preview process, including Qt's title as Hyprland sees it.
 kill "$picker"
 wait "$picker" 2>/dev/null || true
 pointer_to 2500 600
-printf 'P3\n1 1\n255\n32 64 128\n' >"$run/test.ppm"
 open_capture --preview "$run/test.ppm"
 # PICKER-A ends at (3648, 1152). The preview is inset 14 logical pixels.
 in_corner() {

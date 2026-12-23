@@ -1,12 +1,10 @@
 #include "video-ipc.h"
+#include "unix-socket.h"
 #include <QDeadlineTimer>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
-#include <QLocalServer>
-#include <QLocalSocket>
-#include <QPointer>
 #include <QProcess>
 #include <QStandardPaths>
 #include <QThread>
@@ -37,19 +35,23 @@ bool lockNotificationIds(QFile &file, int timeoutMs) {
 QString turinRuntimeDir() {
     // OMACAP_RUNTIME_DIR isolates test runs from a running Turin.
     const QString override = qEnvironmentVariable("OMACAP_RUNTIME_DIR");
-    const QString dir = !override.isEmpty()
-                            ? override
-                            : QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation) +
-                                  "/omacap";
+    const QString dir =
+        !override.isEmpty()
+            ? override
+            : QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation) + "/omacap";
     QDir().mkpath(dir);
-    QFile::setPermissions(dir, QFileDevice::ReadOwner | QFileDevice::WriteOwner |
-                                   QFileDevice::ExeOwner);
+    QFile::setPermissions(dir,
+                          QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
     return dir;
 }
 
-QString videoOwnerSocketPath() { return turinRuntimeDir() + "/video.sock"; }
+QString videoOwnerSocketPath() {
+    return turinRuntimeDir() + "/video.sock";
+}
 
-QString recordingMarkerPath() { return turinRuntimeDir() + "/recording"; }
+QString recordingMarkerPath() {
+    return turinRuntimeDir() + "/recording";
+}
 
 QList<qint64> recordingMarkerPids() {
     QFile marker(recordingMarkerPath());
@@ -64,7 +66,9 @@ QList<qint64> recordingMarkerPids() {
     return pids;
 }
 
-QString notificationIdsPath() { return turinRuntimeDir() + "/notifications"; }
+QString notificationIdsPath() {
+    return turinRuntimeDir() + "/notifications";
+}
 
 bool sendNotification(const QStringList &args) {
     // Under the lock, a recording that starts now either has its marker seen here, or finds
@@ -137,55 +141,19 @@ bool processRunning(qint64 pid) {
 }
 
 std::optional<QJsonObject> askVideoOwner(const QJsonObject &command, int timeoutMs) {
-    QLocalSocket socket;
-    socket.connectToServer(videoOwnerSocketPath());
-    if (!socket.waitForConnected(timeoutMs))
-        return std::nullopt;
-    socket.write(QJsonDocument(command).toJson(QJsonDocument::Compact) + '\n');
-    if (!socket.waitForBytesWritten(timeoutMs))
-        return std::nullopt;
-    QByteArray line;
-    while (!line.contains('\n')) {
-        if (!socket.waitForReadyRead(timeoutMs))
-            return std::nullopt;
-        line += socket.readAll();
-    }
-    const auto reply = QJsonDocument::fromJson(line.left(line.indexOf('\n')));
+    const auto line = askUnixSocket(QFile::encodeName(videoOwnerSocketPath()),
+                                    QJsonDocument(command).toJson(QJsonDocument::Compact) + '\n',
+                                    Answer::Line, timeoutMs);
+    const auto reply = QJsonDocument::fromJson(line.value_or(QByteArray()));
     return reply.isObject() ? std::optional(reply.object()) : std::nullopt;
 }
 
-VideoOwnerServer::VideoOwnerServer(QObject *parent)
-    : QObject(parent), server(new QLocalServer(this)) {
-    connect(server, &QLocalServer::newConnection, this, [this] {
-        while (QLocalSocket *client = server->nextPendingConnection()) {
-            connect(client, &QLocalSocket::disconnected, client, &QObject::deleteLater);
-            connect(client, &QLocalSocket::readyRead, this, [this, client] {
-                while (client->canReadLine()) {
-                    const auto json = QJsonDocument::fromJson(client->readLine().trimmed());
-                    QPointer<QLocalSocket> target = client;
-                    const Reply reply = [target](const QJsonObject &answer) {
-                        if (!target)
-                            return;
-                        target->write(QJsonDocument(answer).toJson(QJsonDocument::Compact) +
-                                      '\n');
-                        // Now, so a reply sent just before quitting still arrives.
-                        target->flush();
-                    };
-                    if (json.isObject())
-                        emit command(json.object(), reply);
-                    else
-                        reply({{"ok", false}, {"error", "Not a JSON object."}});
-                }
-            });
-        }
-    });
+QString videoArgument(const QStringList &args) {
+    static const QStringList extensions{".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi", ".gif"};
+    for (const auto &arg : args)
+        if (!arg.startsWith("--") && std::ranges::any_of(extensions, [&](const QString &e) {
+                return arg.endsWith(e, Qt::CaseInsensitive);
+            }))
+            return QFileInfo(arg).absoluteFilePath();
+    return {};
 }
-
-bool VideoOwnerServer::listen() {
-    QLocalServer::removeServer(videoOwnerSocketPath());
-    return server->listen(videoOwnerSocketPath());
-}
-
-void VideoOwnerServer::close() { server->close(); }
-
-QString VideoOwnerServer::errorString() const { return server->errorString(); }

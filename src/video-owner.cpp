@@ -210,13 +210,3 @@ std::optional<int> forwardToVideoOwner(const QJsonObject &command) {
         notifyError(error);
     return 1;
 }
-
-QString videoArgument(const QStringList &args) {
-    static const QStringList extensions{".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi", ".gif"};
-    for (const auto &arg : args)
-        if (!arg.startsWith("--") && std::ranges::any_of(extensions, [&](const QString &e) {
-                return arg.endsWith(e, Qt::CaseInsensitive);
-            }))
-            return QFileInfo(arg).absoluteFilePath();
-    return {};
-}
