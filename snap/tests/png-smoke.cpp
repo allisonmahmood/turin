@@ -193,11 +193,16 @@ bool refusesWhatQtRefuses(QString &error) {
   const auto rows = [](quint32 count) { return chunk("tuRN", bigEndian({count})); };
   const QByteArray end = chunk("IEND", {});
   const QByteArray few("\x78\x01\x03\x00", 4);
+  QImage small(24, 24, QImage::Format_RGB32);
+  small.fill(Qt::darkCyan);
+  const QByteArray png24 = encodePng(small);
   for (const QByteArray &crafted :
        {signature + rows(0x7F000001) + header(1, 1 << 24) + end,
         signature + rows(0x7FFFFFFF) + header(2000, 2000) + chunk("IDAT", bigEndian({1})) + end,
         signature + header(16384, 16384) + rows(5) + rows(16384) + chunk("IDAT", few) +
             chunk("IDAT", bigEndian({1})) + end,
+        QByteArray(png24).insert(33, chunk("IHDR", bigEndian({32, 24}) +
+                                                      QByteArray("\x08\x02\0\0\0\0", 6))),
         signature + header(1 << 24, 1) + rows(1) + chunk("IDAT", few) +
             chunk("IDAT", bigEndian({1})) + end}) {
     if (!readImage(crafted).isNull()) {

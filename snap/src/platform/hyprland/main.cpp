@@ -248,11 +248,12 @@ int snapMain(int argc, char **argv) {
   std::expected<CaptureRequest, CaptureRequestError> resolved =
       std::unexpected(CaptureRequestError{});
   if (startupParsed && !startupParser.isSet(QStringLiteral("help")) &&
+      !startupParser.isSet(QStringLiteral("help-all")) &&
       !startupParser.isSet(QStringLiteral("version")))
     resolved = resolveCaptureRequest(startupParser);
   std::optional<QLockFile> instanceLock;
-  std::optional<ScreenGrab> screen(std::in_place);
-  if (resolved && !resolved->pin) {
+  // Takes the lock for `wanted`. An exit code when this process ends here.
+  const auto takeLock = [&instanceLock](const CaptureRequest &wanted) -> std::optional<int> {
     const QString runtime = secureRuntimeDirectory();
     startupTimingMark("runtime directory ready");
     if (runtime.isEmpty()) {
@@ -267,8 +268,8 @@ int snapMain(int argc, char **argv) {
     // photograph that overlay. Editing an image always takes over so the
     // requested editor can open.
     const InstanceLockResult lockResult = acquireInstanceLock(
-        *instanceLock, resolved->editingImage() ? InstanceMode::EditFile
-                                                : InstanceMode::Capture);
+        *instanceLock, wanted.editingImage() ? InstanceMode::EditFile
+                                             : InstanceMode::Capture);
     startupTimingMark("instance lock acquired");
     if (lockResult.signalledPid != 0)
       qInfo().noquote() << QStringLiteral("Asked the running Turin overlay (pid %1) to "
@@ -279,6 +280,12 @@ int snapMain(int argc, char **argv) {
         qCritical().noquote() << lockResult.error;
       return lockResult.exitCode;
     }
+    return std::nullopt;
+  };
+  std::optional<ScreenGrab> screen(std::in_place);
+  if (resolved && !resolved->pin) {
+    if (const auto ended = takeLock(*resolved))
+      return *ended;
     // Taken before the overlay shows, or the dim overlay is what it takes.
     if (!resolved->editingImage() && ScreenGrab::beforeQt())
       screen->start(!instantOutput(*resolved));
@@ -338,11 +345,11 @@ int snapMain(int argc, char **argv) {
     return runPinnedCapture(request.pin->path, request.pin->lifetime);
   application.setApplicationDisplayName(QStringLiteral("Turin"));
   const QString &filePath = request.filePath;
-  if (!instanceLock) {
-    // Refused before Qt started, yet fine now: a recording ended meanwhile.
-    qCritical("Turin could not start; try again");
-    return 1;
-  }
+  // Not taken yet when only Qt could make sense of the command line, which may
+  // carry options of its own.
+  if (!instanceLock)
+    if (const auto ended = takeLock(request))
+      return *ended;
   const QuickOutputMode quickOutputMode = request.quickOutputMode;
   const bool editingImage = request.editingImage();
   CaptureEditor::CaptureMode captureMode = request.captureMode;
@@ -490,21 +497,18 @@ int snapMain(int argc, char **argv) {
     } else {
       QApplication::setQuitOnLastWindowClosed(false);
       previewOpen = true;
-      // The picker is gone, so the next capture opens instead of closing it.
-      instanceLock->unlock();
       new CloseWatch(*preview, [&] {
         previewOpen = false;
         if (editorClosed)
           QCoreApplication::quit();
-        else if (owned->isVisible() && !instanceLock->tryLock(0))
-          qWarning("turin: another capture is open too");
       });
     }
     return preview.get();
   });
   // Left with only a preview, which can stay up for days, this process gives
   // back what the editor held: the lock, so the next capture opens rather than
-  // closes this one, and a screen's worth of pixels a few times over.
+  // closes this one (not before the clipboard has this one: they would copy in
+  // either order), and a screen's worth of pixels a few times over.
   QTimer release;
   release.setInterval(50);
   QObject::connect(&editor, &CaptureEditor::closed, &release, [&] {

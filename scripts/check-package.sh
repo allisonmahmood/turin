@@ -9,6 +9,8 @@ test -s /usr/share/licenses/turin/LICENSE
 actual_version=$(QT_QPA_PLATFORM=offscreen /usr/bin/turin --version)
 test "$actual_version" = "$expected_version"
 test /usr/bin/omacap -ef /usr/bin/turin
+# Asking for help starts no capture, which would close one that is open.
+QT_QPA_PLATFORM=offscreen /usr/bin/turin --help-all | grep '^Usage:' >/dev/null
 test -x /usr/lib/turin/turin-video
 # The picker opens while the user waits: the video editor's libraries stay out of it.
 if ldd /usr/bin/turin | grep -E 'libQt6(Quick|Qml|Multimedia)'; then

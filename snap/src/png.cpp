@@ -297,9 +297,11 @@ std::optional<StripedPng> parseStriped(QByteArrayView bytes) {
       return std::nullopt;
     at += size + 12;
     // One header, and first, as every other reader of the file has it.
-    if ((type == "IHDR" && size == 13) != png.size.isEmpty())
+    if ((type == "IHDR") != png.size.isEmpty())
       return std::nullopt;
     if (type == "IHDR") {
+      if (size != 13)
+        return std::nullopt;
       const auto width = qFromBigEndian<quint32>(data.data());
       const auto height = qFromBigEndian<quint32>(data.data() + 4);
       // 8-bit RGB or RGBA, not interlaced, at a size QImage can hold.
