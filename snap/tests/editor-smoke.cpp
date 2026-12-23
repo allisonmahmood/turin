@@ -2859,6 +2859,7 @@ bool runPostCaptureChecks(QString &error, bool autosave) {
     CaptureEditor editor(capture, Mode::Fullscreen, QuickOutputMode::CopyAndPreview);
     editor.setProcessLauncherForTest([](const QString &, const QStringList &) { return false; });
     std::unique_ptr<QWidget> preview;
+    QSignalSpy failed(&editor, &CaptureEditor::outputFailed);
     bool openedFirst = false;
     editor.setPreviewOpener([&](const QImage &card) {
       openedFirst = !QFile::exists(clipboard) && !card.isNull();
@@ -2871,6 +2872,11 @@ bool runPostCaptureChecks(QString &error, bool autosave) {
     if (!QTest::qWaitFor([&] { return preview != nullptr; }, 5000) || !openedFirst ||
         editor.isVisible()) {
       error = QStringLiteral("The preview waited for the capture to be copied");
+      return false;
+    }
+    // A host asked to quit goes by this, before the preview is up and after.
+    if (!editor.outputting()) {
+      error = QStringLiteral("The editor did not say that it was still saving");
       return false;
     }
     // Other programs watch that folder: a screenshot may not come and go there.
@@ -2897,6 +2903,11 @@ bool runPostCaptureChecks(QString &error, bool autosave) {
                         : QStringLiteral("The open preview did not get its screenshot");
       return false;
     }
+    // Back with a failed one, it can be told to quit again.
+    if ((copyFails && editor.outputting()) || failed.size() != (copyFails ? 1 : 0)) {
+      error = QStringLiteral("The editor did not say what became of its screenshot");
+      return false;
+    }
     if (savedShots() - savedBefore != (autosave && !copyFails ? 1 : 0)) {
       error = QStringLiteral("An early preview changed what was saved");
       return false;
@@ -2905,6 +2916,19 @@ bool runPostCaptureChecks(QString &error, bool autosave) {
     if (!QDir(secureRuntimeDirectory())
              .entryList({QStringLiteral("pin-*-1-*.png")}, QDir::Files).isEmpty()) {
       error = QStringLiteral("A closed preview left its screenshot behind");
+      return false;
+    }
+  }
+
+  // Nothing rendered is nothing to pin: the editor has to hear of it.
+  {
+    bool launched = false;
+    QString pinError;
+    if (!launchPinnedCapture({}, PinLifetime::Persistent, pinError,
+                             [&](const QString &, const QStringList &) { return launched = true; })
+             .isEmpty() ||
+        launched || pinError.isEmpty()) {
+      error = QStringLiteral("An empty screenshot was pinned");
       return false;
     }
   }

@@ -75,6 +75,8 @@ signals:
   void captureReady(bool ok, const QString &error);
   /** The editor closed for good; its workers may still be writing. */
   void closed();
+  /** Copying or saving the screenshot failed, and the editor is back with it. */
+  void outputFailed(const QString &error);
 
 public:
   /**
@@ -400,6 +402,9 @@ public:
   void dismiss();
   /// Whether nothing the destructor waits for still runs, so a host that
   /// outlives editors can delete a closed one without its GUI thread waiting.
+  /// Whether a screenshot is on its way out: picked, and not copied and saved
+  /// yet. Quitting now would lose its preview.
+  [[nodiscard]] bool outputting() const { return finishing_ || phase_ == Phase::Export; }
   [[nodiscard]] bool workersIdle() const;
   /// Whether the select phase is in scroll mode. Test accessor.
   [[nodiscard]] bool scrollModeForTest() const { return scrollMode_; }
@@ -782,6 +787,8 @@ private:
   void chooseBackdropImage();
   void finish(OutputMode mode);
   void completeFinish(const FinishResult &result);
+  /// From finish() until its outcome is known.
+  bool finishing_ = false;
   void handleEscape();
   void handleToolbar(const QString &action);
   void paintEdit(QPainter &painter);

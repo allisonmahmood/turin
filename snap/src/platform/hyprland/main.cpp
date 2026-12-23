@@ -257,7 +257,8 @@ int snapMain(int argc, char **argv) {
   // command line gets wrong, the parser below reports.
   std::expected<CaptureRequest, CaptureRequestError> resolved =
       std::unexpected(CaptureRequestError{});
-  if (plainParser.parse(rawArguments) && !plainParser.isSet(QStringLiteral("help")) &&
+  if (plainParser.parse(rawArguments) && !mentionsQtOption(rawArguments) &&
+      !plainParser.isSet(QStringLiteral("help")) &&
       !plainParser.isSet(QStringLiteral("help-all")) &&
       !plainParser.isSet(QStringLiteral("version")))
     resolved = resolveCaptureRequest(plainParser);
@@ -495,14 +496,25 @@ int snapMain(int argc, char **argv) {
   bool previewOpen = false;
   bool editorClosed = false;
   // A capture that finds the lock taken asks its holder to quit, to dismiss
-  // the picker. From the preview on there is none: this screenshot is still
-  // being copied and saved, and its preview stays. The capture may ask a
-  // moment late, having seen the lock just before it was let go.
+  // the picker, and an image to open asks to take its place. Once an area is
+  // picked there is no picker: the screenshot is copied and saved first, and
+  // its preview stays. A capture may ask a moment late, having seen the lock
+  // just before it was let go.
+  bool askedWhileSaving = false;
   QDeadlineTimer askedLate(0);
   signalNotifier.declines = [&] {
-    const bool saving = preview && !editorClosed && !owned->isVisible();
-    return saving || (previewOpen && !askedLate.hasExpired());
+    if (!editorClosed && owned->outputting())
+      return askedWhileSaving = true;
+    return previewOpen && !askedLate.hasExpired();
   };
+  // Nothing came of the wait: make room after all. The shelf has the shot.
+  QObject::connect(&editor, &CaptureEditor::outputFailed, &application,
+                   [&](const QString &failure) {
+    if (!askedWhileSaving)
+      return;
+    sendCaptureNotification(failure);
+    QCoreApplication::quit();
+  });
   editor.setPreviewOpener([&](const QImage &card) {
     // Hyprland knows a pin by its exact title, which the app's name would
     // otherwise follow.
@@ -539,6 +551,8 @@ int snapMain(int argc, char **argv) {
     }
     instanceLock->unlock();
     askedLate.setRemainingTime(1000);
+    // It outlives the terminal it was started from, as a pin's own process does.
+    ::signal(SIGHUP, SIG_IGN);
     // The pin conceals itself from recordings.
     concealment.reset();
     recording.reset();

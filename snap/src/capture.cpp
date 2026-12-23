@@ -1541,6 +1541,10 @@ QString launchPinnedCapture(
     const PinnedCapture &capture, PinLifetime lifetime, QString &error,
     const std::function<bool(const QString &, const QStringList &)> &launcher) {
   StartupTimingScope timing("prepare and launch pin");
+  if (capture.png.isEmpty()) {
+    error = QStringLiteral("Could not prepare screenshot snapshot");
+    return {};
+  }
   prunePinnedSnapshots();
   const QString path = pinnedSnapshotPath(1);
   if (path.isEmpty()) {

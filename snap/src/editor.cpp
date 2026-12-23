@@ -4473,6 +4473,7 @@ void CaptureEditor::finish(OutputMode mode) {
     return;
   endNudgeRun();
   busy_ = true;
+  finishing_ = true;
   const bool snapshotsSuppressed = suppressSnapshots_;
   suppressSnapshots_ = true;
   snapshotDirty_ = false;
@@ -4603,6 +4604,7 @@ void CaptureEditor::completeFinish(const FinishResult &result) {
     startupTimingMark("preview opened");
     return;
   }
+  finishing_ = false;
   const bool openedEarly = std::exchange(previewOpenedEarly_, false);
   if (openedEarly && !result.preview) {
     // Nothing came of it: back to the editor, which says why.
@@ -4626,6 +4628,7 @@ void CaptureEditor::completeFinish(const FinishResult &result) {
       scheduleSnapshot();
       setStatus(result.error);
     }
+    emit outputFailed(result.error);
     return;
   }
   snapshotPath_.clear();

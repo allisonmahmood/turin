@@ -9,7 +9,8 @@
 # goes to the other one, and find a pointer that left before its overlay appeared. The first
 # two have broken without Turin changing: what Hyprland sends an overlay about a pointer on
 # another monitor, and what Qt reports for a pointer entering one, are outside every other test.
-# Neither a usage error nor a second capture may take what the first capture has.
+# Neither a usage error, a second capture nor an image opened while the first capture is still
+# being copied may take what that one has.
 set -euo pipefail
 state=$(realpath -- "${1:?the nested Hyprland state directory}")
 turin=$(realpath -- "${2:?a turin binary}")
@@ -145,7 +146,7 @@ wait "$picker" 2>/dev/null || true
 pointer_to 2500 600
 cat >"$run/bin/wl-copy" <<WRAPPER
 #!/bin/sh
-sleep 1.5
+sleep 2.5
 exec "$(command -v wl-copy)" "\$@"
 WRAPPER
 chmod +x "$run/bin/wl-copy"
@@ -160,21 +161,44 @@ done
 previewed && ! saved ||
   { echo "FAIL: no preview ahead of a slow copy" >&2; sed 's/^/  /' "$run/log" >&2; exit 1; }
 turin_here
-for _ in $(seq 80); do
+for _ in $(seq 100); do
   saved && break
   sleep 0.05
 done
 sleep 0.5
 saved && previewed && [[ -z $(overlay_on) ]] ||
   { echo "FAIL: a second capture took the first one's preview or file" >&2; sed 's/^/  /' "$run/log" >&2; exit 1; }
-asking=("HYPRLAND_INSTANCE_SIGNATURE=$instance")
 echo "A second capture during a slow copy left the first one's preview and file."
+
+# An image to open takes the capture's place, once that has been copied and saved.
+kill "$picker"
+wait "$picker" 2>/dev/null || true
+rm -f "$run/pictures/Screenshots/"*.png
+printf 'P3\n1 1\n255\n32 64 128\n' >"$run/test.ppm"
+open_capture fullscreen
+first=$picker
+for _ in $(seq 60); do
+  previewed && break
+  sleep 0.05
+done
+open_capture "$run/test.ppm"
+editor=$picker
+picker=$first
+for _ in $(seq 120); do
+  [[ -n $(overlay_on) ]] && saved && break
+  sleep 0.05
+done
+[[ -n $(overlay_on) ]] && saved && previewed ||
+  { echo "FAIL: an image opened during a slow copy lost the image, the preview or the file" >&2; sed 's/^/  /' "$run/log" >&2; exit 1; }
+kill "$editor"
+wait "$editor" 2>/dev/null || true
+asking=("HYPRLAND_INSTANCE_SIGNATURE=$instance")
+echo "An image opened during a slow copy waited for it, and the preview stayed."
 
 # Exercise the real preview process, including Qt's title as Hyprland sees it.
 kill "$picker"
 wait "$picker" 2>/dev/null || true
 pointer_to 2500 600
-printf 'P3\n1 1\n255\n32 64 128\n' >"$run/test.ppm"
 open_capture --preview "$run/test.ppm"
 # PICKER-A ends at (3648, 1152). The preview is inset 14 logical pixels.
 in_corner() {

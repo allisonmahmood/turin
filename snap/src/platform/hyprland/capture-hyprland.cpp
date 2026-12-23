@@ -208,10 +208,12 @@ bool captureMonitorPixels(const MonitorInfo &monitor, CaptureData &capture,
     return false;
   }
 
-  // The windows as they are when the capture is asked for.
+  // The windows as they are when the capture is asked for. Without them, a
+  // click on one takes the whole monitor, so a slow answer is waited for.
   if (includeWindows) {
     capture.windows = parseWindows(
-        hyprctl({QStringLiteral("clients"), QStringLiteral("-j")}).value_or(QByteArray()),
+        hyprctl({QStringLiteral("clients"), QStringLiteral("-j")}, 10000)
+            .value_or(QByteArray()),
         capture.monitor);
     startupTimingMark("windows listed");
   }
