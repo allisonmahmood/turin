@@ -20,15 +20,36 @@ permission and on-device checks.
 
 ## Omarchy
 
-On Linux, [`src/main.cpp`](../src/main.cpp) chooses which part of the `turin`
-binary to run before creating a `QApplication`.
+Turin is two programs on Linux. `turin` is the command everything starts with and the
+screenshot side; `turin-video`, under `lib/turin`, records and edits video.
+[`src/main.cpp`](../src/main.cpp) turns into `turin-video` (`execv`, the same process and
+arguments) for anything that needs it. The picker opens while the user waits, and loading the
+media and QML libraries took longer than the rest of its start, so nothing `turin` links may
+bring them back; `scripts/check-package.sh` checks.
 
 - **Capture and screenshots** (`snap/`, derived from [Omasnap](../snap/VENDORED.md)):
   the frozen-screen picker, the screenshot editor, previews and pins. Short-lived
-  processes; previews and pins run as their own processes, as in Omasnap.
+  processes. A capture's preview is a window of the process that captured it; pins, and
+  previews without one, run as their own.
 - **Video** (`src/`, `qml/`): one long-lived process that owns recording, the card shown
   after a recording, the video editor and exports. It holds the video lock and listens
-  on the video socket (`src/video-owner.*`, `src/video-ipc.*`).
+  on the video socket (`src/video-owner.*`, `src/video-server.*`, `src/video-ipc.*`).
+
+### From the key press to the preview
+
+- `snapMain()` (`snap/src/platform/hyprland/main.cpp`) asks Hyprland for the screen before Qt
+  starts, on another thread. Meanwhile Qt starts, and the overlay is built and set up without
+  painting (`CaptureEditor::awaitCapture()`), so it can't get into the capture. Hyprland
+  answers no one while it copies the frame, and waits for another refresh after anything that
+  redraws: ask it for as little as possible before the capture.
+- Once an area is picked, a worker renders it and the preview opens from memory
+  (`openPendingPin()`). The PNG, the clipboard and the file follow, side by side, and
+  `completePendingPin()` gives the preview its file. If one fails, the preview goes and the
+  editor comes back with the reason.
+- Hyprland is asked over its socket (`hyprctl.hpp`), not by running `hyprctl`.
+- Screenshots are PNGs any program reads, written and read by Turin on every core
+  (`snap/src/png.cpp`): each strip of rows is compressed on its own, and a private `tuRN`
+  chunk tells Turin's reader that it can decompress them side by side.
 
 ## Omarchy command line
 
@@ -160,6 +181,18 @@ sets it, and it is kept for new recordings with the rest of the camera's look.
   it: by `Backend::presentCamera()` for the preview and the card, and by the exporter for
   each frame it reads. Both blur the camera at 640×480. A failure fails the export; the
   preview logs it and shows the camera as recorded.
+
+## Exports
+
+`turin-video --export` renders the edit with the preview's own `Composition.qml`, off screen.
+Its stages overlap, a few frames apart: FFmpeg decodes the recording (`FrameSource`), the
+main thread renders, and FFmpeg encodes (`FrameSink`, `src/export-stages.*`), while another
+FFmpeg mixes the sound. A frame that shows what the one before it did is sent again without
+being rendered.
+
+Frames stay YUV outside the renderer, and the GPU converts them on the way in and out
+(`src/export-gl.*`). That takes OpenGL 3 and an 8-bit 4:2:0 recording at its own size, as
+Turin's are; anything else goes through FFmpeg as RGBA. GIFs leave the renderer as RGBA.
 
 ## Video process commands
 

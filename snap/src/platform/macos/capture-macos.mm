@@ -581,8 +581,11 @@ std::optional<QPoint> probePointer() {
 }
 
 bool captureMonitorPixels(const MonitorInfo &monitor, CaptureData &capture,
-                          bool includeWindows, QString &error) {
+                          bool includeWindows, QString &error,
+                          const std::function<void()> &beforeFrame) {
   StartupTimingScope timing("monitor pixels + window discovery");
+  if (beforeFrame)
+    beforeFrame();
   @autoreleasepool {
     rememberScreenNames();
     capture.monitor = monitor;

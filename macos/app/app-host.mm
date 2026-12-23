@@ -41,6 +41,7 @@
 #include <QLockFile>
 #include <QPainter>
 #include <QPointer>
+#include <QSaveFile>
 #include <QScreen>
 #include <QSettings>
 #include <QTextStream>
@@ -729,6 +730,46 @@ Completion answering(std::shared_ptr<HandoffAnswer> answer) {
   };
 }
 
+/// The first time an app reads text, macOS prepares its models for that app,
+/// which takes over half a minute; after that a screenshot takes a tenth of a
+/// second. Each version of macOS starts over. So it is done here, before the
+/// user first asks for text, at a low priority and in a process of its own:
+/// what the models take in memory goes with it.
+void warmTextRecognitionOnce() {
+  const QString marker =
+      QDir(platformStateRoot()).filePath(u"omacap/text-recognition-ready"_s);
+  const QByteArray system =
+      QString::fromNSString(NSProcessInfo.processInfo.operatingSystemVersionString).toUtf8();
+  if (QFile file(marker); file.open(QIODevice::ReadOnly) && file.readAll() == system)
+    return;
+  NSTask *task = [[NSTask alloc] init];
+  task.executableURL = NSBundle.mainBundle.executableURL;
+  task.arguments = @[ @"--warm-text-recognition" ];
+  NSMutableDictionary<NSString *, NSString *> *environment =
+      [NSProcessInfo.processInfo.environment mutableCopy];
+  environment[@"QT_QPA_PLATFORM"] = @"offscreen"; // It shows nothing.
+  task.environment = environment;
+  task.qualityOfService = NSQualityOfServiceUtility;
+  task.terminationHandler = ^(NSTask *ended) {
+    // Tried again next launch otherwise.
+    if (ended.terminationStatus != 0)
+      return;
+    QDir().mkpath(QFileInfo(marker).absolutePath());
+    if (QSaveFile file(marker); file.open(QIODevice::WriteOnly) && file.write(system) > 0)
+      file.commit();
+  };
+  if (NSError *error = nil; ![task launchAndReturnError:&error])
+    qWarning().noquote() << "Could not prepare text recognition:"
+                         << QString::fromNSString(error.localizedDescription);
+}
+
+/// Only that pin goes when the desktop refuses it, where Linux ends its
+/// pin's process.
+void refusePin(QWidget &refused) {
+  refused.close();
+  refused.deleteLater();
+}
+
 /// The resident app. Everything that asks for a capture, an editor or a pin
 /// ends up in route(), which keeps to one capture or editor session at a
 /// time as Linux's instance lock does. GUI thread.
@@ -820,6 +861,9 @@ private:
   void reapRetired();
   void endSession();
   Outcome openPin(const CaptureRequest::Pin &pin);
+  /// Keeps `pin` among the open ones; null, as for a pin that could not open,
+  /// is none.
+  QWidget *keepPin(QWidget *pin);
   void installLauncher();
   void quitOnSignals();
   void watchDisplays();
@@ -911,6 +955,7 @@ bool AppHost::start() {
     pruneEditorHandoffs();
     prunePinnedSnapshots();
   }));
+  warmTextRecognitionOnce();
   watchDisplays();
 
   const QKeySequence hotkey = savedHotkey();
@@ -1296,6 +1341,9 @@ AppHost::Building AppHost::attach(CaptureEditor *editor, QScreen *screen, bool w
   // Closing hides it and ends the session; the host deletes it once its
   // workers are done (eventFilter()).
   editor->setAttribute(Qt::WA_DeleteOnClose);
+  editor->setPreviewOpener([this](const QImage &card) {
+    return keepPin(openPendingPin(card, PinLifetime::Timed, refusePin));
+  });
   Built built{.editor = editor, .windowed = windowed};
   if (!windowed) {
     editor->setScreen(screen);
@@ -1389,18 +1437,18 @@ void AppHost::endSession() {
     presentPending();
 }
 
-Outcome AppHost::openPin(const CaptureRequest::Pin &pin) {
+QWidget *AppHost::keepPin(QWidget *pin) {
   pins_.removeIf([](const QPointer<QWidget> &open) { return open.isNull(); });
-  // Only that pin goes when the desktop refuses it, where Linux ends its
-  // pin's process.
-  QWidget *window = openPinnedCapture(pin.path, pin.lifetime, [](QWidget &refused) {
-    refused.close();
-    refused.deleteLater();
-  });
-  if (!window)
+  if (pin) {
+    pin->setAttribute(Qt::WA_DeleteOnClose);
+    pins_.append(pin);
+  }
+  return pin;
+}
+
+Outcome AppHost::openPin(const CaptureRequest::Pin &pin) {
+  if (!keepPin(openPinnedCapture(pin.path, pin.lifetime, refusePin)))
     return fail(u"Could not open the pinned image %1"_s.arg(pin.path));
-  window->setAttribute(Qt::WA_DeleteOnClose);
-  pins_.append(window);
   return {};
 }
 
@@ -1492,6 +1540,22 @@ int runApp(const AppLaunch &launch) {
   if (launch.request)
     host.route(*launch.request);
   return QApplication::exec();
+}
+
+int runTextWarmup() {
+  QImage page(640, 120, QImage::Format_RGB32);
+  page.fill(Qt::white);
+  {
+    QPainter painter(&page);
+    painter.setPen(Qt::black);
+    painter.setFont(annotationTextFont(8, TextFont::InterDisplay));
+    painter.drawText(page.rect(), Qt::AlignCenter, u"Turin reads text"_s);
+  }
+  QString error;
+  if (!recognizeText(page, error).isEmpty())
+    return 0;
+  qCritical().noquote() << error;
+  return 1;
 }
 
 int runSelfCheck(const QString &path) {

@@ -55,12 +55,14 @@ overlay_on() {
   hyprctl layers -j | jq -r 'to_entries[] | select([.value.levels[][] | .namespace] | index("turin")) | .key' | paste -sd,
 }
 
-# The picker's own hyprctl: the real one, which, armed, moves the pointer to PICKER-B once the
+# For the check that arms it, the picker asks this hyprctl rather than Hyprland's socket, as it
+# does without an instance signature: the real one, which moves the pointer to PICKER-B once the
 # picker has asked for its monitor and before it gets the answer.
 real=$(command -v hyprctl)
 mkdir "$run/bin"
 cat >"$run/bin/hyprctl" <<WRAPPER
 #!/bin/sh
+export HYPRLAND_INSTANCE_SIGNATURE='$instance'
 answer=\$("$real" "\$@") || exit \$?
 if [ "\$1" = monitors ] && [ -e "$run/armed" ]; then
   rm "$run/armed"
@@ -69,8 +71,9 @@ fi
 printf '%s\n' "\$answer"
 WRAPPER
 chmod +x "$run/bin/hyprctl"
+asking=("HYPRLAND_INSTANCE_SIGNATURE=$instance")
 open_capture() {
-  env PATH="$run/bin:$PATH" XDG_CONFIG_HOME="$run/config" XDG_DATA_HOME="$run/data" XDG_STATE_HOME="$run/state" \
+  env "${asking[@]}" XDG_CONFIG_HOME="$run/config" XDG_DATA_HOME="$run/data" XDG_STATE_HOME="$run/state" \
     XDG_CACHE_HOME="$run/cache" TMPDIR="$run/tmp" OMACAP_RUNTIME_DIR="$run/runtime" \
     QT_QPA_PLATFORM=wayland "$turin" "$@" >"$run/log" 2>&1 &
   picker=$!
@@ -110,7 +113,9 @@ kill "$picker"
 wait "$picker" 2>/dev/null || true
 pointer_to 2500 600
 touch "$run/armed"
+asking=(-u HYPRLAND_INSTANCE_SIGNATURE "PATH=$run/bin:$PATH")
 open_capture
+asking=("HYPRLAND_INSTANCE_SIGNATURE=$instance")
 lands_on PICKER-A ||
   { echo "FAIL: chosen with the pointer on PICKER-A, the picker opened on: $(overlay_on)" >&2; sed 's/^/  /' "$run/log" >&2; exit 1; }
 [[ ! -e $run/armed && $(cat "$run/moved") == ok && $(hyprctl cursorpos) == "4200, 800" ]] ||

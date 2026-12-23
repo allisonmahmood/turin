@@ -44,59 +44,74 @@ find_path(ONNXRUNTIME_INCLUDE_DIR onnxruntime_cxx_api.h PATH_SUFFIXES onnxruntim
 # Contracts between the capture overlay and the video process.
 add_library(turin-ipc STATIC
   src/record-request.cpp src/record-request.h
+  src/sessions.cpp src/sessions.h
+  src/unix-socket.cpp src/unix-socket.h
   src/video-ipc.cpp src/video-ipc.h
 )
 target_include_directories(turin-ipc PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_features(turin-ipc PUBLIC cxx_std_23)
-target_link_libraries(turin-ipc PUBLIC Qt6::Core Qt6::Network)
+target_link_libraries(turin-ipc PUBLIC Qt6::Core)
 
 # Capture overlay, screenshot editor, previews and pins, derived from Omasnap.
 add_subdirectory(snap)
 
 # The video editor: recording, edit model, timeline and exports.
-add_library(turin-video STATIC
+add_library(turin-video-core STATIC
   src/backend.cpp src/backend.h
   src/background-blur.cpp src/background-blur.h
   src/chrome-items.cpp src/chrome-items.h
+  src/export-gl.cpp src/export-gl.h
+  src/export-stages.cpp src/export-stages.h
   src/exporter.cpp src/exporter.h
   src/frames.h
   src/model.cpp src/model.h
+  src/record-devices.cpp src/record-devices.h
   src/recorder.cpp src/recorder.h
   src/recording-chrome.cpp src/recording-chrome.h
   src/recording-layout.cpp src/recording-layout.h
   src/theme.cpp src/theme.h
   src/video-icons.cpp src/video-icons.h
   src/video-owner.cpp src/video-owner.h
+  src/video-server.cpp src/video-server.h
   src/video-stage.cpp src/video-stage.h
   src/waveforms.cpp src/waveforms.h
 )
-target_include_directories(turin-video PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_compile_features(turin-video PUBLIC cxx_std_23)
-target_compile_options(turin-video PRIVATE -Wall -Wextra)
+target_include_directories(turin-video-core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_features(turin-video-core PUBLIC cxx_std_23)
+target_compile_options(turin-video-core PRIVATE -Wall -Wextra)
 # omasnap-core supplies the recording chrome's theme and fonts.
-target_link_libraries(turin-video PUBLIC turin-ipc omasnap-core
+target_link_libraries(turin-video-core PUBLIC turin-ipc omasnap-core
   Qt6::Core Qt6::DBus Qt6::Gui Qt6::Widgets Qt6::Qml Qt6::Quick Qt6::QuickControls2
   Qt6::Multimedia Qt6::OpenGL Qt6::Network)
-target_include_directories(turin-video SYSTEM PRIVATE "${ONNXRUNTIME_INCLUDE_DIR}")
+target_include_directories(turin-video-core SYSTEM PRIVATE "${ONNXRUNTIME_INCLUDE_DIR}")
 
-qt_add_executable(turin
-  src/main.cpp
+# The command and the screenshot side. It links none of the video editor's libraries: loading
+# them took longer than everything else before the picker shows. turin-video, which has them,
+# is a program of its own that turin turns into (src/main.cpp).
+qt_add_executable(turin src/main.cpp)
+target_compile_options(turin PRIVATE -Wall -Wextra)
+target_link_libraries(turin PRIVATE omasnap-core)
+
+qt_add_executable(turin-video
+  src/video-main.cpp
   src/video-app.cpp src/video-app.h
   resources.qrc
 )
-target_compile_options(turin PRIVATE -Wall -Wextra)
-target_link_libraries(turin PRIVATE turin-video omasnap-core)
+target_compile_options(turin-video PRIVATE -Wall -Wextra)
+target_link_libraries(turin-video PRIVATE turin-video-core omasnap-core)
 # The QML import scan only links plugins into static Qt builds, and it would also
 # read tests/notification-daemon.qml, a Quickshell file the app never loads.
-set_target_properties(turin PROPERTIES QT_QML_MODULE_NO_IMPORT_SCAN TRUE)
+set_target_properties(turin-video PROPERTIES QT_QML_MODULE_NO_IMPORT_SCAN TRUE)
 
 if(BUILD_TESTING)
   qt_add_executable(turin-tests tests/integration.cpp resources.qrc)
-  target_link_libraries(turin-tests PRIVATE turin-video Qt6::Concurrent Qt6::Test)
+  target_link_libraries(turin-tests PRIVATE turin-video-core Qt6::Concurrent Qt6::Test)
   set_target_properties(turin-tests PROPERTIES QT_QML_MODULE_NO_IMPORT_SCAN TRUE)
 endif()
 
 install(TARGETS turin RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+# Where videoProgram() looks, next to the bin directory.
+install(TARGETS turin-video RUNTIME DESTINATION lib/turin)
 install(FILES packaging/turin.desktop DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
 install(FILES packaging/turin.svg DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps")
 install(FILES LICENSE DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/turin")

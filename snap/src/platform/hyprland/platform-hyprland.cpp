@@ -2,10 +2,12 @@
  *  platformConfigRoot(), and the Omarchy wallpaper backdrop-assets.hpp offers. */
 #include "platform.hpp"
 #include "platform-traits.hpp"
+#include "video-process.hpp"
 
 #include "backdrop-assets.hpp"
 #include "capture.hpp"
 #include "chrome-theme.hpp"
+#include "hyprctl.hpp"
 
 #include <QDir>
 #include <QFile>
@@ -16,8 +18,11 @@
 #include <QStandardPaths>
 #include <QtLogging>
 
+#include <cerrno>
+#include <cstring>
 #include <filesystem>
 #include <system_error>
+#include <unistd.h>
 
 namespace {
 // What applicationFilePath() reads, resolved at load: Qt empties that once
@@ -34,6 +39,26 @@ const QString kExecutablePath = [] {
 bool launchTurin(const QStringList &arguments) {
   return !kExecutablePath.isEmpty() &&
          QProcess::startDetached(kExecutablePath, arguments);
+}
+
+QString videoProgram() {
+  const QDir here = QFileInfo(kExecutablePath).dir();
+  for (const QString &place : {QStringLiteral("turin-video"),
+                               QStringLiteral("../lib/turin/turin-video")})
+    if (const QFileInfo program(here.filePath(place)); program.isExecutable())
+      return program.canonicalFilePath();
+  return {};
+}
+
+int becomeVideoProcess(char **argv) {
+  const QByteArray program = QFile::encodeName(videoProgram());
+  if (!program.isEmpty()) {
+    argv[0] = const_cast<char *>(program.constData());
+    ::execv(program.constData(), argv);
+  }
+  qCritical("Could not start turin-video, which records and edits video: %s",
+            program.isEmpty() ? "it is not installed" : std::strerror(errno));
+  return 1;
 }
 
 QScreen *platformScreenForMonitor(const MonitorInfo &monitor) {
@@ -57,23 +82,15 @@ void prepareChooserWindow() {
   // The overlay has no xdg-shell parent for its choosers. Without a rule,
   // Hyprland tiles the independent dialog and rearranges the user's windows.
   // Register before mapping, on a worker.
-  QProcess process;
-  process.start(QStringLiteral("hyprctl"),
-                {QStringLiteral("eval"),
-                 QStringLiteral("hl.window_rule({ name = \"turin-chooser\", "
-                                "match = { class = \"^turin$\", "
-                                "title = \"^(Save screenshot as|Choose a "
-                                "backdrop (image|colour))$\" }, "
-                                "float = true, center = true, opacity = 1 })")});
-  if (!process.waitForFinished(500)) {
-    process.kill();
-    process.waitForFinished(500);
+  const auto answer = hyprctl(
+      {QStringLiteral("eval"),
+       QStringLiteral("hl.window_rule({ name = \"turin-chooser\", "
+                      "match = { class = \"^turin$\", "
+                      "title = \"^(Save screenshot as|Choose a "
+                      "backdrop (image|colour))$\" }, "
+                      "float = true, center = true, opacity = 1 })")});
+  if (!answer || answer->contains("error"))
     qWarning("Could not configure the floating chooser window");
-  } else if (process.exitStatus() != QProcess::NormalExit ||
-             process.exitCode() != 0 ||
-             process.readAllStandardOutput().contains("error")) {
-    qWarning("Could not configure the floating chooser window");
-  }
 }
 
 QString currentWallpaperPath() {

@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-"$repo/scripts/build.sh" --target turin
+"$repo/scripts/build.sh" --target turin turin-video
 install -Dm755 "$repo/build/turin" "$HOME/.local/bin/turin"
+# turin looks for it here: ../lib/turin from its own directory.
+install -Dm755 "$repo/build/turin-video" "$HOME/.local/lib/turin/turin-video"
 data=${XDG_DATA_HOME:-$HOME/.local/share}
 install -Dm644 "$repo/packaging/turin.svg" "$data/icons/hicolor/scalable/apps/turin.svg"
 mkdir -p "$data/applications"

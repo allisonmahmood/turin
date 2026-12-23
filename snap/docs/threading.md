@@ -26,9 +26,9 @@ reading its corresponding worker:
 
 | Watcher | Worker does |
 |---|---|
-| `captureWatcher_` | Reads window/monitor pixels via `captureMonitorPixels` |
+| `captureWatcher_` | Reads window/monitor pixels via `captureMonitorPixels`; at launch, a capture begun before Qt (`awaitCapture`) |
 | `ocrWatcher_` | Renders the OCR crop and runs `tesseract` |
-| `finishWatcher_` | Renders/encodes the export, copies/saves/launches the preview, then records the recent document |
+| `finishWatcher_` | Renders the export, which the preview shows at once; encodes it, copies and saves side by side, then records the recent document |
 | `snapshotWatcher_` | Writes the crash-recovery working snapshot + operation log |
 | `pinWatcher_` | Renders and launches a pinned compositor window, then records the capture |
 | `recentsWatcher_` | Lists and decodes thumbnails for the recents shelf |
@@ -129,6 +129,14 @@ display resolution cost tens of milliseconds on every paint however small the
 damage. `paintEdit()` composes just the patch `spotlightSampleBounds()` says
 the lenses read, which is a fraction of their own area.
 
+## Splitting one image over the cores
+
+`inParallel()` (`src/parallel.hpp`) splits a render or a PNG among the caller
+and the pool's idle threads, so a worker can use it without waiting for a free
+one. Memory is what runs out first, not cores: `renderCapture()` paints bands
+small enough for a core's cache, and skips the backdrop an opaque screenshot
+hides.
+
 ## The one documented exception
 
 Before any window exists — single-instance handover in `src/instance-lock.cpp`,
@@ -186,20 +194,27 @@ earlier in the same call.
 
 See also [editing-model.md](editing-model.md) for what state a background
 render is allowed to read, and [dependencies.md](dependencies.md) for the
-processes (`tesseract`, `wl-copy`/`wl-paste`, `hyprctl`) these workers spawn.
+processes (`tesseract`, `wl-copy`/`wl-paste`) these workers spawn.
 
 ## Floating pins
 
-The output worker encodes the full-resolution PNG with `writePng`, verifies
-clipboard output, and prepares a bounded display thumbnail before launching
-the pin process. Its first frame decodes only that thumbnail, avoiding a full
+A fresh capture's preview opens in the capturing process as soon as the
+worker has rendered it, from memory (`openPendingPin()`): starting a process and
+decoding a file for it took longer than everything else. It cannot expire, and
+a button pressed waits, until the worker has written its snapshot
+(`completePendingPin()`). The editor then goes, along with its lock and pixels,
+and the process stays for the preview alone.
+
+Other pins are processes of their own. The output worker writes the
+full-resolution PNG and a bounded display thumbnail before launching
+one. Its first frame decodes only that thumbnail, avoiding a full
 6K PNG decode just to paint a 200-pixel-wide card. The thumbnail is protected
 and removed with its source lock. Copy, Save, drag payloads, and editing use
 the full-resolution file; thumbnails are never output or working documents.
 
 Pin placement, compositor polling, and move dispatches run on a single worker
 per pin process. The GUI applies completed geometry snapshots through a watcher;
-it never waits for `hyprctl` during a drag. A runtime lock serializes placement
+it never waits for Hyprland during a drag. A runtime lock serializes placement
 across pin processes, with short-lived target reservations covering compositor
 animation latency. The initial monitor query uses the same worker pool; a fallback frame maps
 immediately and adopts the display-shaped size when the query finishes.

@@ -1,9 +1,17 @@
-/** @fileoverview Fast, bounded PNG encoding for ordinary 8-bit captures. */
+/** @fileoverview PNG for ordinary 8-bit captures, written and read back on
+ *  every core. The image is cut into strips of rows, each its own IDAT chunk
+ *  that refers to nothing before it. Any PNG reader sees one ordinary stream;
+ *  kStripChunk tells readPng() that it can inflate the strips side by side. */
 #include "png.hpp"
 
+#include "parallel.hpp"
+#include "strip-deflate.hpp"
+
+#include <QBuffer>
 #include <QByteArray>
 #include <QChar>
 #include <QColorSpace>
+#include <QFile>
 #include <QImage>
 #include <QImageWriter>
 #include <QIODevice>
@@ -18,12 +26,28 @@
 
 #include <libdeflate.h>
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <memory>
+#include <optional>
+#include <span>
+#include <vector>
 
 namespace {
 constexpr QLatin1StringView kLogicalSizeKey("Turin logical size");
+constexpr QByteArrayView kSignature("\x89PNG\r\n\x1a\n", 8);
+/// Holds the rows per strip. Its case marks it as optional and private, and
+/// tells programs that change the pixels not to keep it.
+constexpr char kStripChunk[] = "tuRN";
+/// Filtered bytes per strip: enough to compress well, few enough to stay in
+/// a core's own cache.
+constexpr qsizetype kStripBytes = 256 * 1024;
+/// The row filters writePng() uses: bytes as they are, which suits flat and
+/// gradient areas, or less the byte above, which suits everything else.
+constexpr uchar kNoFilter = 0;
+constexpr uchar kUpFilter = 2;
 
 QString logicalSizeText(const QSize &size) {
   return QStringLiteral("%1x%2").arg(size.width()).arg(size.height());
@@ -65,24 +89,97 @@ QSize pngLogicalSize(const QImage &image) {
   return size;
 }
 
+namespace {
+/// One strip as its IDAT chunk's data, with the checksums of both sides.
+struct Strip {
+  std::vector<std::uint8_t> data;
+  quint32 adler = 1;
+  qsizetype filteredBytes = 0;
+};
+
+/// zlib's checksum of two buffers end to end, from each one's own.
+quint32 joinedAdler(quint32 first, quint32 second, qsizetype secondBytes) {
+  constexpr quint64 base = 65521;
+  const quint64 low = first & 0xFFFF;
+  const quint64 a = (low + (second & 0xFFFF) + base - 1) % base;
+  const quint64 b = ((first >> 16) + (second >> 16) +
+                     (quint64(secondBytes) % base) * (low + base - 1)) % base;
+  return quint32(b << 16 | a);
+}
+
+/// `rows` rows of `image` from `top`, without copying them.
+QImage rowsOf(const QImage &image, int top, int rows) {
+  return QImage(image.constScanLine(top), image.width(), rows, image.bytesPerLine(),
+                image.format());
+}
+
+/// The rows of `pixels` as PNG scanlines, each led by its filter. The first
+/// has none above it to refer to: it may be a strip's own first.
+void filterRows(const QImage &pixels, uchar filter, std::vector<std::uint8_t> &filtered) {
+  const qsizetype rowBytes = qsizetype(pixels.width()) * pixels.depth() / 8;
+  filtered.resize(std::size_t((rowBytes + 1) * pixels.height()));
+  std::uint8_t *out = filtered.data();
+  const uchar *above = nullptr;
+  for (int y = 0; y < pixels.height(); ++y, out += rowBytes) {
+    const uchar *row = pixels.constScanLine(y);
+    *out++ = above ? filter : kNoFilter;
+    if (above && filter == kUpFilter)
+      for (qsizetype x = 0; x < rowBytes; ++x)
+        out[x] = uchar(row[x] - above[x]);
+    else
+      std::memcpy(out, row, std::size_t(rowBytes));
+    above = row;
+  }
+}
+
+/// The filter that makes `pixels` smaller, going by a patch in its middle.
+uchar bestFilter(const QImage &pixels, std::vector<std::uint8_t> &filtered) {
+  const QSize size = pixels.size().boundedTo(QSize(1024, 4));
+  const QImage patch(pixels.constScanLine((pixels.height() - size.height()) / 2) +
+                         qsizetype(pixels.width() - size.width()) / 2 * pixels.depth() / 8,
+                     size.width(), size.height(), pixels.bytesPerLine(), pixels.format());
+  thread_local std::vector<std::uint8_t> sample;
+  const auto compressed = [&](uchar filter) {
+    filterRows(patch, filter, filtered);
+    sample.clear();
+    deflateStrip(filtered, filtered.size() / std::size_t(size.height()), true, sample);
+    return sample.size();
+  };
+  return compressed(kNoFilter) < compressed(kUpFilter) ? kNoFilter : kUpFilter;
+}
+
+/// Filters and compresses `rows` rows from `top`. `image` has no colour table.
+Strip encodeStrip(const QImage &image, int top, int rows, bool alpha, bool last) {
+  const QImage pixels = rowsOf(image, top, rows)
+                            .convertToFormat(alpha ? QImage::Format_RGBA8888
+                                                   : QImage::Format_RGB888);
+  if (pixels.isNull())
+    return {};
+  thread_local std::vector<std::uint8_t> filtered;
+  filterRows(pixels, bestFilter(pixels, filtered), filtered);
+  Strip strip;
+  strip.filteredBytes = qsizetype(filtered.size());
+  strip.adler = libdeflate_adler32(1, filtered.data(), filtered.size());
+  if (top == 0)
+    strip.data = {0x78, 0x01}; // the zlib header: a 32 KiB window, fastest
+  deflateStrip(filtered, filtered.size() / std::size_t(rows), last, strip.data);
+  return strip;
+}
+} // namespace
+
 bool writePng(const QImage &image, QIODevice &device) {
   if (image.isNull() || !device.isWritable())
     return false;
 
   const bool alpha = image.hasAlphaChannel();
   const QPixelFormat format = image.pixelFormat();
-  const qsizetype rowBytes = qsizetype(image.width()) * (alpha ? 4 : 3);
-  const qsizetype stride = rowBytes + 1;
   const auto textKeys = image.textKeys();
   const bool captureSizeOnly = textKeys.size() == 1 &&
                                textKeys.first() == kLogicalSizeKey &&
                                !pngLogicalSize(image).isEmpty();
-  // libdeflate compresses a whole buffer. Keep its extra working memory
-  // bounded for long scroll captures, and let Qt preserve uncommon formats
-  // and metadata without maintaining a second general-purpose PNG codec.
-  constexpr qsizetype maxFilteredBytes = qsizetype(128) * 1024 * 1024;
-  if (image.height() > maxFilteredBytes / stride || image.depth() > 32 ||
-      format.redSize() > 8 || format.greenSize() > 8 ||
+  // Qt preserves uncommon formats and metadata without a second
+  // general-purpose PNG codec here.
+  if (image.depth() > 32 || format.redSize() > 8 || format.greenSize() > 8 ||
       format.blueSize() > 8 || format.alphaSize() > 8 ||
       image.colorSpace().isValid() || (!textKeys.isEmpty() && !captureSizeOnly) ||
       !image.offset().isNull()) {
@@ -91,38 +188,29 @@ bool writePng(const QImage &image, QIODevice &device) {
     return writer.write(image);
   }
 
-  const QImage pixels = image.convertToFormat(alpha ? QImage::Format_RGBA8888
-                                                   : QImage::Format_RGB888);
-  if (pixels.isNull())
+  const QImage direct =
+      image.depth() >= 24 ? image
+                          : image.convertToFormat(alpha ? QImage::Format_ARGB32
+                                                        : QImage::Format_RGB32);
+  if (direct.isNull())
     return false;
-  QByteArray filtered(stride * pixels.height(), Qt::Uninitialized);
-  for (int y = 0; y < pixels.height(); ++y) {
-    char *row = filtered.data() + qsizetype(y) * stride;
-    // No row prediction: screenshots compress well at level 1, and this
-    // also avoids an expensive inverse filter in downstream PNG readers.
-    *row = 0;
-    std::memcpy(row + 1, pixels.constScanLine(y), rowBytes);
-  }
-  const std::unique_ptr<libdeflate_compressor, decltype(&libdeflate_free_compressor)>
-      compressor(libdeflate_alloc_compressor(1), libdeflate_free_compressor);
-  if (!compressor)
-    return false;
-  const auto capacity = static_cast<qsizetype>(
-      libdeflate_zlib_compress_bound(compressor.get(), filtered.size()));
-  QByteArray compressed(capacity, Qt::Uninitialized);
-  const size_t bytes = libdeflate_zlib_compress(
-      compressor.get(), filtered.constData(), filtered.size(),
-      compressed.data(), compressed.size());
-  if (bytes == 0)
-    return false;
-  compressed.truncate(static_cast<qsizetype>(bytes));
+  const int height = direct.height();
+  const qsizetype stride = qsizetype(direct.width()) * (alpha ? 4 : 3) + 1;
+  const int stripRows = int(std::clamp<qsizetype>(kStripBytes / stride, 1, height));
+  const int count = (height + stripRows - 1) / stripRows;
+  std::vector<Strip> strips(static_cast<std::size_t>(count));
+  inParallel(count, [&](int index) {
+    const int top = index * stripRows;
+    strips[std::size_t(index)] = encodeStrip(
+        direct, top, std::min(stripRows, height - top), alpha, index == count - 1);
+  });
 
   QByteArray header(13, '\0');
-  qToBigEndian(static_cast<quint32>(pixels.width()), header.data());
-  qToBigEndian(static_cast<quint32>(pixels.height()), header.data() + 4);
+  qToBigEndian(static_cast<quint32>(direct.width()), header.data());
+  qToBigEndian(static_cast<quint32>(height), header.data() + 4);
   header[8] = 8; // bits per channel
   header[9] = alpha ? 6 : 2; // RGBA or RGB; standard PNG, non-interlaced
-  if (device.write("\x89PNG\r\n\x1a\n", 8) != 8 ||
+  if (device.write(kSignature.data(), kSignature.size()) != kSignature.size() ||
       !writeChunk(device, "IHDR", header))
     return false;
   if (image.dotsPerMeterX() > 0 && image.dotsPerMeterY() > 0) {
@@ -139,5 +227,194 @@ bool writePng(const QImage &image, QIODevice &device) {
       !writeChunk(device, "tEXt", QByteArray(kLogicalSizeKey.data(), kLogicalSizeKey.size()) + '\0' +
                                      image.text(kLogicalSizeKey).toLatin1()))
     return false;
-  return writeChunk(device, "IDAT", compressed) && writeChunk(device, "IEND", {});
+  QByteArray rowsPerStrip(4, '\0');
+  qToBigEndian(static_cast<quint32>(stripRows), rowsPerStrip.data());
+  if (!writeChunk(device, kStripChunk, rowsPerStrip))
+    return false;
+  quint32 adler = 1;
+  for (const Strip &strip : strips) {
+    if (strip.data.empty() ||
+        !writeChunk(device, "IDAT", QByteArray::fromRawData(
+                                        reinterpret_cast<const char *>(strip.data.data()),
+                                        qsizetype(strip.data.size()))))
+      return false;
+    adler = joinedAdler(adler, strip.adler, strip.filteredBytes);
+  }
+  QByteArray checksum(4, '\0');
+  qToBigEndian(adler, checksum.data());
+  return writeChunk(device, "IDAT", checksum) && writeChunk(device, "IEND", {});
+}
+
+QByteArray encodePng(const QImage &image) {
+  QByteArray png;
+  QBuffer buffer(&png);
+  return buffer.open(QIODevice::WriteOnly) && writePng(image, buffer) ? png : QByteArray();
+}
+
+namespace {
+using Decompressor =
+    std::unique_ptr<libdeflate_decompressor, decltype(&libdeflate_free_decompressor)>;
+
+/// The strips of a PNG writePng() wrote, and what its other chunks say.
+struct StripedPng {
+  QSize size;
+  bool alpha = false;
+  int stripRows = 0;
+  QSize dotsPerMeter;
+  QString logicalSize;
+  /// Each strip's deflate data, without zlib's header.
+  QList<QByteArrayView> strips;
+  quint32 adler = 0;
+};
+
+/// Reads the chunks of `bytes`; none for anything writePng() did not write.
+std::optional<StripedPng> parseStriped(QByteArrayView bytes) {
+  if (!bytes.startsWith(kSignature))
+    return std::nullopt;
+  StripedPng png;
+  bool ended = false;
+  for (qsizetype at = kSignature.size(); !ended;) {
+    if (bytes.size() - at < 12)
+      return std::nullopt;
+    const qsizetype size = qFromBigEndian<quint32>(bytes.data() + at);
+    if (size > bytes.size() - at - 12)
+      return std::nullopt;
+    const QByteArrayView type = bytes.sliced(at + 4, 4);
+    const QByteArrayView data = bytes.sliced(at + 8, size);
+    if (libdeflate_crc32(0, type.data(), std::size_t(size) + 4) !=
+        qFromBigEndian<quint32>(data.data() + size))
+      return std::nullopt;
+    at += size + 12;
+    if (type == "IHDR" && size == 13) {
+      const auto width = qFromBigEndian<quint32>(data.data());
+      const auto height = qFromBigEndian<quint32>(data.data() + 4);
+      // 8-bit RGB or RGBA, not interlaced, at a size QImage can hold.
+      if (width == 0 || height == 0 || width > 1 << 24 || height > 1 << 24 ||
+          data[8] != 8 || (data[9] != 2 && data[9] != 6) || data[12] != 0)
+        return std::nullopt;
+      png.size = QSize(int(width), int(height));
+      png.alpha = data[9] == 6;
+    } else if (type == "pHYs" && size == 9 && data[8] == 1) {
+      png.dotsPerMeter = QSize(qFromBigEndian<qint32>(data.data()),
+                               qFromBigEndian<qint32>(data.data() + 4));
+    } else if (type == "tEXt" && data.startsWith(kLogicalSizeKey) &&
+               size > kLogicalSizeKey.size() && data[kLogicalSizeKey.size()] == '\0') {
+      png.logicalSize = QString::fromLatin1(data.sliced(kLogicalSizeKey.size() + 1));
+    } else if (type == QByteArrayView(kStripChunk, 4) && size == 4) {
+      const auto rows = qFromBigEndian<quint32>(data.data());
+      if (rows == 0 || rows > quint32(png.size.height()))
+        return std::nullopt;
+      png.stripRows = int(rows);
+    } else if (type == "IDAT" && png.stripRows > 0) {
+      png.strips.push_back(data);
+    } else if (type == "IEND") {
+      ended = true;
+    } else {
+      return std::nullopt;
+    }
+  }
+  if (png.stripRows == 0 ||
+      png.strips.size() != (png.size.height() + png.stripRows - 1) / png.stripRows + 1 ||
+      png.strips.constLast().size() != 4 || png.strips.constFirst().size() < 2)
+    return std::nullopt;
+  png.adler = qFromBigEndian<quint32>(png.strips.takeLast().data());
+  png.strips.first() = png.strips.constFirst().sliced(2);
+  return png;
+}
+
+/// Inflates and unfilters one strip into `rows`, the image's rows it holds.
+/// Its checksum, or none when it is not what writePng() makes.
+std::optional<quint32> decodeStrip(QByteArrayView data, bool alpha, QImage &rows) {
+  const qsizetype rowBytes = qsizetype(rows.width()) * (alpha ? 4 : 3);
+  const std::size_t filteredBytes = std::size_t((rowBytes + 1) * rows.height());
+  // libdeflate reads up to a final block, which only the last strip has.
+  thread_local std::vector<char> stream;
+  constexpr std::array<char, 5> kFinalBlock{1, 0, 0, char(0xFF), char(0xFF)};
+  stream.assign(data.begin(), data.end());
+  stream.insert(stream.end(), kFinalBlock.begin(), kFinalBlock.end());
+  thread_local std::vector<uchar> filtered;
+  filtered.resize(filteredBytes);
+  thread_local const Decompressor inflater(libdeflate_alloc_decompressor(),
+                                           libdeflate_free_decompressor);
+  if (!inflater ||
+      libdeflate_deflate_decompress(inflater.get(), stream.data(), stream.size(),
+                                    filtered.data(), filtered.size(),
+                                    nullptr) != LIBDEFLATE_SUCCESS)
+    return std::nullopt;
+  const quint32 adler = libdeflate_adler32(1, filtered.data(), filtered.size());
+  QImage pixels(rows.size(), alpha ? QImage::Format_RGBA8888 : QImage::Format_RGB888);
+  if (pixels.isNull())
+    return std::nullopt;
+  const uchar *in = filtered.data();
+  const uchar *above = nullptr;
+  for (int y = 0; y < rows.height(); ++y, in += rowBytes) {
+    const uchar filter = *in++;
+    uchar *out = pixels.scanLine(y);
+    if (filter == kNoFilter)
+      std::memcpy(out, in, std::size_t(rowBytes));
+    else if (filter == kUpFilter && above)
+      for (qsizetype x = 0; x < rowBytes; ++x)
+        out[x] = uchar(in[x] + above[x]);
+    else
+      return std::nullopt;
+    above = out;
+  }
+  const QImage converted = pixels.convertToFormat(rows.format());
+  if (converted.isNull())
+    return std::nullopt;
+  for (int y = 0; y < rows.height(); ++y)
+    std::memcpy(rows.scanLine(y), converted.constScanLine(y), std::size_t(rows.width()) * 4);
+  return adler;
+}
+
+QImage readStriped(QByteArrayView bytes) {
+  const std::optional<StripedPng> png = parseStriped(bytes);
+  if (!png)
+    return {};
+  // What Qt decodes the same file to.
+  QImage image(png->size, png->alpha ? QImage::Format_ARGB32 : QImage::Format_RGB32);
+  if (image.isNull())
+    return {};
+  uchar *const pixels = image.bits();
+  const qsizetype stride = image.bytesPerLine();
+  std::vector<std::optional<quint32>> adlers(std::size_t(png->strips.size()));
+  const auto rowsIn = [&](int index) {
+    return std::min(png->stripRows, png->size.height() - index * png->stripRows);
+  };
+  inParallel(int(png->strips.size()), [&](int index) {
+    QImage rows(pixels + stride * index * png->stripRows, png->size.width(), rowsIn(index),
+                stride, image.format());
+    adlers[std::size_t(index)] = decodeStrip(png->strips[index], png->alpha, rows);
+  });
+  quint32 adler = 1;
+  for (int index = 0; index < int(adlers.size()); ++index) {
+    const std::optional<quint32> &strip = adlers[std::size_t(index)];
+    if (!strip)
+      return {};
+    adler = joinedAdler(adler, *strip,
+                        (qsizetype(png->size.width()) * (png->alpha ? 4 : 3) + 1) * rowsIn(index));
+  }
+  if (adler != png->adler)
+    return {};
+  if (!png->dotsPerMeter.isEmpty()) {
+    image.setDotsPerMeterX(png->dotsPerMeter.width());
+    image.setDotsPerMeterY(png->dotsPerMeter.height());
+  }
+  if (!png->logicalSize.isEmpty())
+    image.setText(kLogicalSizeKey, png->logicalSize);
+  return image;
+}
+} // namespace
+
+QImage readImage(const QByteArray &bytes) {
+  const QImage image = readStriped(bytes);
+  return image.isNull() ? QImage::fromData(bytes) : image;
+}
+
+QImage readImage(const QString &path) {
+  QFile file(path);
+  if (file.open(QIODevice::ReadOnly) && file.peek(kSignature.size()) == kSignature)
+    return readImage(file.readAll());
+  // By name, so Qt can go by the suffix too.
+  return QImage(path);
 }

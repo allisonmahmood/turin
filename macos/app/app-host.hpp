@@ -28,6 +28,10 @@ struct AppLaunch {
 /// for failure) once the app knows what became of it, the app's otherwise.
 [[nodiscard]] int runApp(const AppLaunch &launch);
 
+/// Reads some text and forgets it, so that macOS has what it needs to do that
+/// quickly from then on (warmTextRecognitionOnce()). 0 once it has.
+int runTextWarmup();
+
 /// Renders a styled, annotated synthetic screenshot to the PNG at `path`
 /// through the export path: the bundled fonts, the look, the PNG writer. Needs
 /// no display. 0 once the file reads back at the layout's size with the

@@ -133,7 +133,7 @@ QImage decodeWithQt(const QByteArray &bytes) {
   if (const QSize size = reader.size();
       size.isValid() && !withinDecodeBudget(size.width(), size.height(), pixelBytes))
     return {};
-  return reader.read();
+  return readImage(bytes);
 }
 
 /// Qt first, so a PNG keeps the logical size Turin wrote into it.
@@ -150,7 +150,7 @@ QImage loadImageFile(const QString &path, QString &error) {
   // Qt as the app has it set up, so a tall image beyond the fallback budget
   // still opens; then ImageIO for what the bundle's Qt cannot read (HEIC,
   // TIFF, WebP).
-  QImage image(path);
+  QImage image = readImage(path);
   if (image.isNull()) {
     @autoreleasepool {
       if (NSData *data = [NSData dataWithContentsOfFile:path.toNSString()]; data.length > 0)
@@ -226,9 +226,8 @@ bool copyPngFileToClipboard(const QString &path, QString &error) {
 }
 
 bool copyImageToClipboard(const QImage &image, QString &error) {
-  QByteArray png;
-  QBuffer buffer(&png);
-  if (!buffer.open(QIODevice::WriteOnly) || !writePng(image, buffer)) {
+  const QByteArray png = encodePng(image);
+  if (png.isEmpty()) {
     error = QStringLiteral("Could not encode screenshot as PNG");
     return false;
   }

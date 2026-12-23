@@ -1,5 +1,8 @@
 #pragma once
+#include <QFuture>
 #include <QImage>
+#include <QThreadPool>
+#include <future>
 #include <memory>
 #include <vector>
 // Blurs what is behind the person in a camera frame, as video calls do. A small model
@@ -22,8 +25,34 @@ class BackgroundBlur {
     static QImage blend(const QImage &frame, const QImage &mask, double amount);
 
   private:
+    friend class BlurAhead;
+    // How much of each pixel is a person, for the model's square; for the frame alone, then
+    // steadied by the one before it (empty for none).
+    using Person = std::vector<float>;
     struct Model;
+    static Person find(Model &model, const QImage &frame);
+    static void steady(Person &person, const Person &before);
+    static QImage maskOf(const Person &person);
     std::unique_ptr<Model> model; // loaded by the first frame that needs it
-    std::vector<float> previous;  // the last frame's mask, before its edge is drawn
+    Person previous;              // the last frame's, before its edge is drawn
     QImage lastFrame, lastMask;   // the last frame and the mask it was given
+};
+// BackgroundBlur::apply() for an export, which has the frames to come at hand: finding the
+// person takes far longer than anything else done to a frame, so several are worked on at once.
+// Each still waits for the one before it to steady its outline, so the frames come out as
+// apply() gives them.
+class BlurAhead {
+  public:
+    explicit BlurAhead(double amount);
+    ~BlurAhead();
+    // Give it a run's frames in order. Throws like apply(), from the future too.
+    QFuture<QImage> apply(const QImage &frame);
+    // The next frame does not follow the last one.
+    void reset() { before = {}; }
+
+  private:
+    const double amount;
+    std::unique_ptr<BackgroundBlur::Model> model;
+    std::shared_future<BackgroundBlur::Person> before;
+    QThreadPool pool;
 };

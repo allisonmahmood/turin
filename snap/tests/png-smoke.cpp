@@ -32,6 +32,52 @@ QByteArray imageData(const QByteArray &png) {
   return data;
 }
 
+/// readImage() must give what Qt gives, whichever of the two reads the file.
+bool readsAsQt(const QByteArray &png, QString &error) {
+  const QImage ours = readImage(png);
+  const QImage qt = QImage::fromData(png);
+  if (ours == qt && ours.format() == qt.format() && ours.text() == qt.text() &&
+      ours.dotsPerMeterX() == qt.dotsPerMeterX() && ours.dotsPerMeterY() == qt.dotsPerMeterY())
+    return true;
+  error = QStringLiteral("Turin and Qt read the same PNG differently (%1x%2)")
+              .arg(qt.width()).arg(qt.height());
+  return false;
+}
+
+/// Something screenshot-like over many strips: flat areas, text-like edges,
+/// gradients and a noisy corner, at widths that leave rows unaligned.
+QImage busyPicture(const QSize &size, QImage::Format format, QRandomGenerator &random) {
+  QImage picture(size, QImage::Format_ARGB32);
+  for (int y = 0; y < size.height(); ++y) {
+    auto *row = reinterpret_cast<QRgb *>(picture.scanLine(y));
+    for (int x = 0; x < size.width(); ++x)
+      row[x] = x < size.width() / 3 ? ((x / 3 + y / 7) % 5 ? 0xFFF4F1EAU : 0xFF22262AU)
+               : y < size.height() / 2 ? qRgba(x & 255, y & 255, (x + y) & 255, 255 - (y & 63))
+                                       : random.generate();
+  }
+  return picture.convertToFormat(format);
+}
+
+/// Damage anywhere must neither crash nor pass for the picture: a reader that
+/// trusts the strips has to notice what libpng would.
+bool survivesDamage(const QByteArray &png, QRandomGenerator &random, QString &error) {
+  const QImage whole = QImage::fromData(png);
+  for (int attempt = 0; attempt < 200; ++attempt) {
+    QByteArray damaged = png;
+    if (attempt % 4 == 0)
+      damaged.truncate(random.bounded(damaged.size()));
+    else
+      damaged[random.bounded(damaged.size())] ^= char(1 << random.bounded(8));
+    const QImage read = readImage(damaged);
+    const QImage qt = QImage::fromData(damaged);
+    if (read != qt && read != whole) {
+      error = QStringLiteral("A damaged PNG read as another picture");
+      return false;
+    }
+  }
+  return true;
+}
+
 bool roundTrip(const QImage &source, QString &error) {
   QByteArray bytes;
   QBuffer buffer(&bytes);
@@ -58,7 +104,7 @@ bool roundTrip(const QImage &source, QString &error) {
     error = QStringLiteral("PNG pixels or metadata changed for format %1").arg(source.format());
     return false;
   }
-  return true;
+  return readsAsQt(bytes, error);
 }
 
 class FailingDevice : public QIODevice {
@@ -118,6 +164,24 @@ bool runPngSmoke(QString &error) {
       return false;
   }
 
+  for (const QSize size : {QSize(701, 1203), QSize(2050, 777), QSize(5, 90000)}) {
+    for (const auto format : {QImage::Format_RGB32, QImage::Format_ARGB32,
+                              QImage::Format_ARGB32_Premultiplied}) {
+      const QImage picture = busyPicture(size, format, random);
+      QByteArray png;
+      QBuffer output(&png);
+      if (!roundTrip(picture, error))
+        return false;
+      if (!output.open(QIODevice::WriteOnly) || !writePng(picture, output) ||
+          !png.contains("tuRN")) {
+        error = QStringLiteral("An ordinary capture was not written in strips");
+        return false;
+      }
+      if (size.width() == 701 && !survivesDamage(png, random, error))
+        return false;
+    }
+  }
+
   QImage precise(7, 3, QImage::Format_RGBA64);
   precise.fill(QColor::fromRgba64(111, 2222, 33333, 44444));
   for (const auto format : {QImage::Format_RGBA64, QImage::Format_RGB30,
@@ -154,8 +218,7 @@ bool runPngSmoke(QString &error) {
       return false;
     }
   }
-  // A long scroll exercises the streaming path, above the bounded encoder's
-  // scratch budget. Sparse contents keep this regression inexpensive.
+  // A long scroll. Sparse contents keep this inexpensive.
   QImage scroll(1024, 33000, QImage::Format_ARGB32);
   scroll.fill(Qt::white);
   scroll.setPixelColor(23, 32999, Qt::red);
@@ -168,5 +231,5 @@ bool runPngSmoke(QString &error) {
     error = QStringLiteral("A long scrolling capture lost pixels in PNG output");
     return false;
   }
-  return true;
+  return readsAsQt(bytes, error);
 }

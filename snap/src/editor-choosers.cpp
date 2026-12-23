@@ -5,8 +5,10 @@
 #include "capture.hpp"
 #include "overlay-chrome.hpp"
 #include "overlay-surface.hpp"
+#include "pin-layout.hpp"
 #include "pin.hpp"
 #include "platform.hpp"
+#include "png.hpp"
 #include "recent-snaps.hpp"
 #include "pin-file.hpp"
 
@@ -213,9 +215,16 @@ void CaptureEditor::saveAsToPath(const QString &path) {
     const QImage image = render();
     QString error;
     if (savePngFile(image, path, error)) {
+      // The PNG just saved, rather than another encode of the same pixels.
+      QFile saved(path);
+      const QByteArray png = saved.open(QIODevice::ReadOnly) ? saved.readAll() : encodePng(image);
       const QString preview = launchPinnedCapture(
-          image, renderedCaptureLogicalSize(capture, image.size()), false,
-          PinLifetime::Timed, error, launcher, log.recentId, path);
+          {.png = png,
+           .card = pinDisplayImage(image),
+           .logicalSize = renderedCaptureLogicalSize(capture, image.size()),
+           .recentId = log.recentId,
+           .savedPath = path},
+          PinLifetime::Timed, error, launcher);
       if (!preview.isEmpty()) {
         if (document)
           document->finishSavedPreview(log, path);

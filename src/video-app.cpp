@@ -2,6 +2,7 @@
 #include "backend.h"
 #include "exporter.h"
 #include "overlay-chrome.hpp"
+#include "sessions.h"
 #include "video-owner.h"
 #include "video-stage.h"
 #include <QApplication>
@@ -10,19 +11,6 @@
 #include <QQuickStyle>
 #include <QThread>
 
-namespace {
-// Keep Qt's storage keys so preferences and unfinished edits survive the rename.
-void nameApp() {
-    QCoreApplication::setApplicationName("omacap");
-    QCoreApplication::setOrganizationName("OmaCap");
-}
-} // namespace
-
-bool videoRecoverable() {
-    nameApp();
-    return Backend::recoverable();
-}
-
 int runVideoApp(int argc, char **argv) {
     // As in Omasnap: LayerShellQt::Window::get gives only the overlay and the card a layer
     // role, so the floating editor and choosers keep Qt's xdg-shell integration. Qt's generic
@@ -30,7 +18,7 @@ int runVideoApp(int argc, char **argv) {
     qunsetenv("QT_WAYLAND_SHELL_INTEGRATION");
     qputenv("QT_QPA_PLATFORMTHEME", "generic");
     QGuiApplication::setDesktopFileName("turin");
-    nameApp();
+    nameVideoApp();
     QApplication app(argc, argv);
     app.setApplicationDisplayName("Turin");
     app.setApplicationVersion(QStringLiteral(TURIN_VERSION));

@@ -3,6 +3,8 @@
 /** @fileoverview Exercises capture editor behavior without a live compositor.
  */
 #include "capture.hpp"
+#include "pin.hpp"
+#include "png.hpp"
 #include "capture-state.hpp"
 #include "backdrop-assets.hpp"
 #include "scroll-focus-smoke.hpp"
@@ -45,6 +47,7 @@
 #include <QApplication>
 #include <sys/file.h>
 #include <QBackingStore>
+#include <QSignalSpy>
 #include <QTextBlock>
 #include <QTextLayout>
 #include <QBuffer>
@@ -2564,6 +2567,7 @@ bool runPostCaptureChecks(QString &error, bool autosave) {
   };
   if (!executable(QStringLiteral("wl-copy"), QByteArrayLiteral(
           "#!/bin/sh\n"
+          "sleep \"${OMACAP_TEST_COPY_SECONDS:-0}\"\n"
           "if [ -n \"$OMACAP_TEST_COPY_FAIL\" ]; then echo unavailable >&2; exit 1; fi\n"
           "cat > \"$OMACAP_TEST_PIN_CLIPBOARD\"\n")) ||
       !executable(QStringLiteral("wl-paste"), QByteArrayLiteral(
@@ -2833,6 +2837,62 @@ bool runPostCaptureChecks(QString &error, bool autosave) {
         error = QStringLiteral("Picker shortcut replaced the Ellipse shortcut in the editor");
         return false;
       }
+    }
+  }
+
+  // A host's own preview opens from the rendered capture, before it is copied,
+  // and gets its file after. If copying fails, it goes and the editor is back.
+  const auto savedShots = [&directory] {
+    return QDir(directory.filePath(QStringLiteral("saved")))
+        .entryList({QStringLiteral("*.png")}, QDir::Files).size();
+  };
+  for (const bool copyFails : {false, true}) {
+    const qsizetype savedBefore = savedShots();
+    if (copyFails)
+      qputenv("OMACAP_TEST_COPY_FAIL", "1");
+    qputenv("OMACAP_TEST_COPY_SECONDS", "0.5");
+    const auto restoreCopy = qScopeGuard([] {
+      qunsetenv("OMACAP_TEST_COPY_FAIL");
+      qunsetenv("OMACAP_TEST_COPY_SECONDS");
+    });
+    QFile::remove(clipboard);
+    CaptureEditor editor(capture, Mode::Fullscreen, QuickOutputMode::CopyAndPreview);
+    editor.setProcessLauncherForTest([](const QString &, const QStringList &) { return false; });
+    std::unique_ptr<QWidget> preview;
+    bool openedFirst = false;
+    editor.setPreviewOpener([&](const QImage &card) {
+      openedFirst = !QFile::exists(clipboard) && !card.isNull();
+      preview.reset(openPendingPin(card, PinLifetime::Timed, [](QWidget &) {}));
+      return preview.get();
+    });
+    QSignalSpy closed(&editor, &CaptureEditor::closed);
+    editor.resize(800, 600);
+    editor.show();
+    if (!QTest::qWaitFor([&] { return preview != nullptr; }, 5000) || !openedFirst ||
+        editor.isVisible()) {
+      error = QStringLiteral("The preview waited for the capture to be copied");
+      return false;
+    }
+    editor.waitForExport();
+    const QStringList snapshots = QDir(secureRuntimeDirectory())
+                                      .entryList({QStringLiteral("pin-*-1-*.png")}, QDir::Files);
+    if (copyFails ? !editor.isVisible() || !editor.editingForTest() || !closed.isEmpty() ||
+                        !snapshots.isEmpty()
+                  : editor.isVisible() || closed.size() != 1 || snapshots.isEmpty() ||
+                        !QFile::exists(clipboard)) {
+      error = copyFails ? QStringLiteral("A failed copy did not bring the editor back")
+                        : QStringLiteral("The open preview did not get its screenshot");
+      return false;
+    }
+    if (savedShots() - savedBefore != (autosave && !copyFails ? 1 : 0)) {
+      error = QStringLiteral("An early preview changed what was saved");
+      return false;
+    }
+    preview.reset();
+    if (!QDir(secureRuntimeDirectory())
+             .entryList({QStringLiteral("pin-*-1-*.png")}, QDir::Files).isEmpty()) {
+      error = QStringLiteral("A closed preview left its screenshot behind");
+      return false;
     }
   }
 
@@ -3333,20 +3393,14 @@ bool runScreenshotFilenameChecks(QString &error) {
   });
   QImage image(4, 4, QImage::Format_RGB32);
   image.fill(Qt::red);
-  const QString source = QDir(directory.path()).filePath(
-      QStringLiteral("source.png"));
-  if (!image.save(source)) {
-    error = QStringLiteral("Could not write filename-check source");
-    return false;
-  }
-  // The move reads the real config path; keep the developer's own
+  // Saving reads the real config path; keep the developer's own
   // [output] filename out of this check.
   QStandardPaths::setTestModeEnabled(true);
   const auto restoreTestMode =
       qScopeGuard([] { QStandardPaths::setTestModeEnabled(false); });
   QString moveError;
-  const QString saved = moveSnapshotToScreenshots(
-      source, moveError, appFilenameSlug(QStringLiteral("firefox")));
+  const QString saved = savePngToScreenshots(
+      encodePng(image), moveError, appFilenameSlug(QStringLiteral("firefox")));
   const QString name = QFileInfo(saved).fileName();
   static const QRegularExpression pattern(QStringLiteral(
       "^turin-\\d{4}-\\d{2}-\\d{2}_\\d{2}-\\d{2}-\\d{2}-firefox\\.png$"));
@@ -12701,6 +12755,9 @@ int main(int argc, char **argv) {
     qputenv(variable, path.toUtf8());
   }
   qunsetenv("OMACAP_RUNTIME_DIR");
+  // Nor its compositor: tests answer for Hyprland with a hyprctl of their own
+  // (platform/hyprland/hyprctl.hpp).
+  qunsetenv("HYPRLAND_INSTANCE_SIGNATURE");
   // No Omarchy theme: no wallpaper unless a test provides one.
   qputenv("OMACAP_THEME_ROOT", isolatedHome.filePath(QStringLiteral("theme")).toUtf8());
   // Fresh captures start plain here, as Omasnap's do, and editors never

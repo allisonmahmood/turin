@@ -7,6 +7,7 @@ find_package(PkgConfig REQUIRED)
 find_package(LayerShellQt REQUIRED)
 pkg_check_modules(WaylandClient REQUIRED IMPORTED_TARGET wayland-client)
 pkg_check_modules(Libdeflate REQUIRED IMPORTED_TARGET libdeflate)
+pkg_check_modules(Fontconfig REQUIRED IMPORTED_TARGET fontconfig)
 find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
 
 set(PROTOCOL_XMLS
@@ -33,6 +34,8 @@ endforeach()
 
 set(OMASNAP_PLATFORM_SOURCES
   src/platform/hyprland/capture-hyprland.cpp
+  src/platform/hyprland/hyprctl.cpp
+  src/platform/hyprland/hyprctl.hpp
   src/platform/hyprland/instance-lock.cpp
   src/platform/hyprland/main.cpp
   src/platform/hyprland/overlay-dismissal.cpp
@@ -44,13 +47,14 @@ set(OMASNAP_PLATFORM_SOURCES
   src/platform/hyprland/recording-state.cpp
   src/platform/hyprland/scroll-inject.cpp
   src/platform/hyprland/surface-capture.cpp
+  src/platform/hyprland/video-process.hpp
   ${PROTOCOL_SOURCES}
 )
 set(OMASNAP_PLATFORM_LIBS
-  Qt6::Multimedia
   LayerShellQt::Interface
   PkgConfig::WaylandClient
   PkgConfig::Libdeflate
+  PkgConfig::Fontconfig
 )
 elseif(TURIN_PLATFORM STREQUAL "macos")
 # No package manager to lean on: build libdeflate into the app.
@@ -108,6 +112,7 @@ set(OMASNAP_SHARED
   src/pin-file.hpp
   src/pin-layout.cpp
   src/pin-layout.hpp
+  src/parallel.hpp
   src/png.cpp
   src/png.hpp
   src/capture.cpp
@@ -152,6 +157,8 @@ set(OMASNAP_SHARED
   src/scroll-inject.hpp
   src/startup-timing.cpp
   src/startup-timing.hpp
+  src/strip-deflate.cpp
+  src/strip-deflate.hpp
   src/stroke-smoothing.cpp
   src/stroke-smoothing.hpp
   src/editor.cpp

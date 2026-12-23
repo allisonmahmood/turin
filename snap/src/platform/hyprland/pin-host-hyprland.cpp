@@ -1,9 +1,11 @@
-/** @fileoverview Hyprland's pin host (pin-host.hpp): hyprctl for rules,
+/** @fileoverview Hyprland's pin host (pin-host.hpp): Hyprland for rules,
  *  placement and focus, the user's file manager over D-Bus for reveal, and
  *  evdev for the primary button. */
 #include "pin-host.hpp"
 
+#include "hyprctl.hpp"
 #include "pin-layout.hpp"
+#include "unix-socket.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -12,7 +14,6 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QLocalSocket>
 #include <QPair>
 #include <QProcess>
 #include <QSocketNotifier>
@@ -57,10 +58,8 @@ QString runForOutput(const QString &program, const QStringList &arguments,
 }
 
 bool hyprDispatch(const QString &expression) {
-  bool ok = false;
-  const QString output = runForOutput(QStringLiteral("hyprctl"),
-                                      {QStringLiteral("dispatch"), expression}, &ok);
-  return ok && output.trimmed() == QStringLiteral("ok");
+  return hyprctl({QStringLiteral("dispatch"), expression})
+             .value_or(QByteArray()).trimmed() == "ok";
 }
 
 bool preservePinFrame(const QString &address) {
@@ -78,12 +77,11 @@ bool preservePinFrame(const QString &address) {
                        "value = \"%2\", window = \"address:%3\" })")
             .arg(property.first, property.second, address));
   }
-  bool ok = false;
-  const QString output = runForOutput(
-      QStringLiteral("hyprctl"),
-      {QStringLiteral("--batch"), commands.join(QStringLiteral("; "))}, &ok);
-  const QStringList replies = output.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
-  return ok && replies.size() == commands.size() &&
+  const auto output =
+      hyprctl({QStringLiteral("--batch"), commands.join(QStringLiteral("; "))});
+  const QStringList replies = QString::fromUtf8(output.value_or(QByteArray()))
+                                  .split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+  return replies.size() == commands.size() &&
          std::all_of(replies.cbegin(), replies.cend(), [](const QString &reply) {
            return reply.trimmed() == QStringLiteral("ok");
          });
@@ -100,15 +98,26 @@ void configureWindow(QWidget &pin) {
   const QString runtime = qEnvironmentVariable("XDG_RUNTIME_DIR");
   if (instance.isEmpty() || runtime.isEmpty())
     return;
-  auto *events = new QLocalSocket(&pin);
-  QObject::connect(events, &QLocalSocket::readyRead, &pin, [events] {
-    while (events->canReadLine()) {
-      if (events->readLine().startsWith("configreloaded>>"))
-        static_cast<void>(QtConcurrent::run(prepare));
-    }
+  const int events = connectUnixSocket(QFile::encodeName(
+      runtime + QStringLiteral("/hypr/") + instance + QStringLiteral("/.socket2.sock")));
+  if (events < 0)
+    return;
+  auto *readable = new QSocketNotifier(events, QSocketNotifier::Read, &pin);
+  QObject::connect(readable, &QObject::destroyed, [events] { ::close(events); });
+  QObject::connect(readable, &QSocketNotifier::activated, &pin,
+                   [events, readable, pending = QByteArray()]() mutable {
+    char part[4096];
+    ssize_t size = 0;
+    while ((size = ::read(events, part, sizeof(part))) > 0)
+      pending.append(part, size);
+    if (size == 0) // Hyprland has gone.
+      readable->setEnabled(false);
+    const qsizetype complete = pending.lastIndexOf('\n') + 1;
+    if (pending.startsWith("configreloaded>>") ||
+        QByteArrayView(pending).first(complete).contains("\nconfigreloaded>>"))
+      static_cast<void>(QtConcurrent::run(prepare));
+    pending.remove(0, complete);
   });
-  events->connectToServer(runtime + QStringLiteral("/hypr/") + instance +
-                          QStringLiteral("/.socket2.sock"), QIODevice::ReadOnly);
 }
 
 QString uniqueTitle() {
@@ -120,9 +129,7 @@ bool prepare() {
   // Register before mapping: a post-capture preview must not take keyboard
   // focus from the app the user is returning to. Hovering subsequently
   // follows normal mouse focus so pin shortcuts target the hovered capture.
-  bool ok = false;
-  const QString output = runForOutput(
-      QStringLiteral("hyprctl"),
+  const auto output = hyprctl(
       {QStringLiteral("eval"),
        QStringLiteral(R"lua(
          local rule = {
@@ -137,8 +144,8 @@ bool prepare() {
            rule["hyprbars:no_bar"] = true
          end
          hl.window_rule(rule)
-       )lua").arg(kPinCornerMargin)}, &ok);
-  return ok && !output.contains(QStringLiteral("error"), Qt::CaseInsensitive);
+       )lua").arg(kPinCornerMargin)});
+  return output && !output->toLower().contains("error");
 }
 
 bool adopt(const Surface &pin) {
@@ -152,8 +159,7 @@ bool adopt(const Surface &pin) {
 QVector<Surface> surfaces() {
   QVector<Surface> pins;
   const QJsonArray clients = QJsonDocument::fromJson(
-      runForOutput(QStringLiteral("hyprctl"),
-                   {QStringLiteral("-j"), QStringLiteral("clients")}).toUtf8()).array();
+      hyprctl({QStringLiteral("-j"), QStringLiteral("clients")}).value_or(QByteArray())).array();
   for (const QJsonValue &value : clients) {
     const QJsonObject client = value.toObject();
     const QString title = client.value(QStringLiteral("title")).toString();
@@ -175,8 +181,7 @@ QVector<Surface> surfaces() {
 QVector<Monitor> monitors() {
   QVector<Monitor> result;
   const QJsonArray monitors = QJsonDocument::fromJson(
-      runForOutput(QStringLiteral("hyprctl"),
-                   {QStringLiteral("-j"), QStringLiteral("monitors")}).toUtf8()).array();
+      hyprctl({QStringLiteral("-j"), QStringLiteral("monitors")}).value_or(QByteArray())).array();
   for (const QJsonValue &value : monitors) {
     const QJsonObject monitor = value.toObject();
     result.push_back({pinMonitorGeometry(monitor), pinMonitorWorkArea(monitor),
@@ -187,8 +192,7 @@ QVector<Monitor> monitors() {
 
 std::optional<QPoint> pointer() {
   const QJsonObject cursor = QJsonDocument::fromJson(
-      runForOutput(QStringLiteral("hyprctl"),
-                   {QStringLiteral("-j"), QStringLiteral("cursorpos")}).toUtf8()).object();
+      hyprctl({QStringLiteral("-j"), QStringLiteral("cursorpos")}).value_or(QByteArray())).object();
   if (!cursor.contains(QStringLiteral("x")) || !cursor.contains(QStringLiteral("y")))
     return std::nullopt;
   return QPoint(cursor.value(QStringLiteral("x")).toInt(),

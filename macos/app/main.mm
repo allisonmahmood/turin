@@ -39,6 +39,10 @@ int main(int argc, char **argv) {
       u"agent"_s, u"Run as the menu bar app here, rather than hand requests to it."_s);
   agent.setFlags(QCommandLineOption::HiddenFromHelp);
   parser.addOption(agent);
+  QCommandLineOption warmText(
+      u"warm-text-recognition"_s, u"Get macOS ready to recognize text, then exit."_s);
+  warmText.setFlags(QCommandLineOption::HiddenFromHelp);
+  parser.addOption(warmText);
   // --help and --version exit here.
   parser.process(application);
   if (!loadCaptureFonts()) {
@@ -47,6 +51,8 @@ int main(int argc, char **argv) {
   }
   if (parser.isSet(selfCheck))
     return runSelfCheck(parser.value(selfCheck));
+  if (parser.isSet(warmText))
+    return runTextWarmup();
 
   AppLaunch launch;
   // LaunchServices (Finder, `open`, a command line handing over) starts

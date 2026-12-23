@@ -7,6 +7,8 @@
 #include "chrome-theme.hpp"
 #include "card-stack.hpp"
 #include "pin-file.hpp"
+#include "pin-layout.hpp"
+#include "pin.hpp"
 
 #include "stitch.hpp"
 #include "icons.hpp"
@@ -17,6 +19,7 @@
 #include "palette-config.hpp"
 #include "platform.hpp"
 #include "platform-traits.hpp"
+#include "png.hpp"
 #include "recent-snaps.hpp"
 #include "scroll-capture.hpp"
 #include "startup-timing.hpp"
@@ -25,6 +28,7 @@
 #include <QtConcurrent/QtConcurrentRun>
 
 #include <QApplication>
+#include <QBackingStore>
 #include <QUuid>
 #include <QSignalBlocker>
 #include <QClipboard>
@@ -903,7 +907,7 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
   });
 
   connect(&finishWatcher_, &QFutureWatcher<FinishResult>::resultReadyAt, this,
-          [this] { completeFinish(finishWatcher_.result()); });
+          [this](int index) { completeFinish(finishWatcher_.resultAt(index)); });
 
   connect(&reopenWatcher_, &QFutureWatcher<ReopenResult>::finished, this,
           [this] { completeReopenRecent(reopenWatcher_.result()); });
@@ -920,10 +924,12 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
       startSnapshotRender();
   });
 
-  connect(&captureWatcher_, &QFutureWatcher<CaptureJob>::finished, this,
+  connect(&captureWatcher_, &QFutureWatcher<ScreenCapture>::finished, this,
           [this] {
             capturePending_ = false;
-            const CaptureJob job = captureWatcher_.result();
+            // awaitCapture() may have held painting for this.
+            setUpdatesEnabled(true);
+            const ScreenCapture job = captureWatcher_.result();
             if (!job.ok) {
               setStatus(QStringLiteral("Screen capture failed"));
               emit captureReady(false, job.error);
@@ -1007,9 +1013,9 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
     updatePointerCursor();
     update();
   });
-  connect(&followWatcher_, &QFutureWatcher<CaptureJob>::finished, this, [this] {
+  connect(&followWatcher_, &QFutureWatcher<ScreenCapture>::finished, this, [this] {
     following_ = false;
-    CaptureJob job = followWatcher_.result();
+    ScreenCapture job = followWatcher_.result();
     if (!job.ok) {
       // Not again in this pick: the pointer resting there would retry it on
       // every motion. It may have gone on to another monitor meanwhile.
@@ -3693,8 +3699,11 @@ void CaptureEditor::pinSnapshot() {
         RecentSnapWriter recent(log.recentId);
         const QImage image = render();
         result.path = launchPinnedCapture(
-            image, renderedCaptureLogicalSize(captureCopy, image.size()),
-            false, PinLifetime::Persistent, result.error, launcher, log.recentId);
+            {.png = encodePng(image),
+             .card = pinDisplayImage(image),
+             .logicalSize = renderedCaptureLogicalSize(captureCopy, image.size()),
+             .recentId = log.recentId},
+            PinLifetime::Persistent, result.error, launcher);
         completion.addResult(result);
         rememberCapture(recent, source, log, image, previous);
       }));
@@ -3703,17 +3712,39 @@ void CaptureEditor::pinSnapshot() {
 void CaptureEditor::startCapture(CaptureMode mode, bool includeWindows) {
   if (captureStarted_ || !capture_.source.isNull())
     return;
-  captureStarted_ = true;
-  capturePending_ = true;
-  pendingMode_ = mode;
   const MonitorInfo monitor = capture_.monitor;
-  captureWatcher_.setFuture(QtConcurrent::run([monitor, includeWindows] {
-    CaptureJob job;
+  awaitCapture(mode, QtConcurrent::run([monitor, includeWindows] {
+    ScreenCapture job;
     job.capture.monitor = monitor;
     job.ok =
         captureMonitorPixels(monitor, job.capture, includeWindows, job.error);
     return job;
   }));
+}
+
+void CaptureEditor::awaitCapture(CaptureMode mode,
+                                 const QFuture<ScreenCapture> &capture) {
+  captureStarted_ = true;
+  capturePending_ = true;
+  pendingMode_ = mode;
+  if (!isVisible())
+    setUpdatesEnabled(false);
+  captureWatcher_.setFuture(capture);
+}
+
+void CaptureEditor::prepareFirstPaint() {
+  shortcutGuide_->setEntries(captureHotkeyEntries());
+  if (QBackingStore *store = backingStore()) {
+    store->resize(size());
+    store->beginPaint(rect());
+    // Text loads its fonts and glyphs even where nothing of it shows.
+    QImage nowhere(1, 1, QImage::Format_ARGB32_Premultiplied);
+    nowhere.setDevicePixelRatio(devicePixelRatioF());
+    QPainter painter(&nowhere);
+    paintSelectChrome(painter);
+    store->endPaint();
+  }
+  startupTimingMark("first paint prepared");
 }
 
 bool CaptureEditor::canFollowPointer() const {
@@ -3758,7 +3789,7 @@ void CaptureEditor::followPointer() {
   following_ = true;
   followScreen_ = target->name();
   followWatcher_.setFuture(QtConcurrent::run([at] {
-    CaptureJob job;
+    ScreenCapture job;
     job.ok = probeMonitorAt(at, job.capture.monitor, job.error) &&
              captureMonitorPixels(job.capture.monitor, job.capture, true,
                                   job.error);
@@ -3860,6 +3891,10 @@ void CaptureEditor::enterExport() {
                             : quickOutputMode_ == QuickOutputMode::CopyAndPreview
                                 ? OutputMode::CopyAndPreview
                                 : OutputMode::Both;
+  // The overlay goes as soon as its preview can show: painting it again first
+  // only holds that up.
+  if (previewOpener_ && output == OutputMode::CopyAndPreview)
+    setUpdatesEnabled(false);
   // Fullscreen can arrive here during construction; launch only after the
   // caller has finished setting up the surface and its event loop.
   QTimer::singleShot(0, this, [this, output] { finish(output); });
@@ -4458,10 +4493,15 @@ void CaptureEditor::finish(OutputMode mode) {
   const auto render = renderer();
   const QString appSlug =
       appFilenameSlug(dominantAppClass(capture_.windows, selection_));
-  const auto launcher = processLauncher_;
+  auto launcher = processLauncher_;
   const bool savedPreview = phase_ == Phase::Edit;
+  // Editing a pin replaces that pin's own window, once the new one is ready.
+  const bool previewEarly =
+      previewOpener_ && !pinDocument_ &&
+      (mode == OutputMode::CopyAndPreview || (savedPreview && mode != OutputMode::Copy));
   finishWatcher_.setFuture(QtConcurrent::run([captureCopy, source, log, previous,
                                               render, appSlug, mode, launcher, savedPreview,
+                                              previewEarly,
                                               document = pinDocument_,
                                               snapshotsSuppressed, pendingSnapshot,
                                               workingSource, workingLog](QPromise<FinishResult> &completion) mutable {
@@ -4477,6 +4517,16 @@ void CaptureEditor::finish(OutputMode mode) {
         QFile::remove(workingSource);
     };
     const QImage image = render();
+    if (previewEarly && !image.isNull()) {
+      FinishResult shown;
+      shown.card = pinDisplayImage(image);
+      completion.addResult(shown);
+      // The preview is up already: all it needs is its snapshot.
+      launcher = [&result](const QString &, const QStringList &arguments) {
+        result.preview = arguments.constLast();
+        return true;
+      };
+    }
     const auto retainAfterOutput = qScopeGuard([&] {
       startupTimingMark("capture output ready");
       completion.addResult(result);
@@ -4495,56 +4545,76 @@ void CaptureEditor::finish(OutputMode mode) {
     });
     const bool autosave = mode == OutputMode::CopyAndPreview &&
                           loadOutputConfig(defaultConfigPath()).autosave;
-    if (mode == OutputMode::CopyAndPreview && !autosave) {
-      static_cast<void>(launchPinnedCapture(
-          image, renderedCaptureLogicalSize(captureCopy, image.size()),
-          true, PinLifetime::Timed, result.error, launcher, log.recentId));
+    const bool copies = mode != OutputMode::Save;
+    const bool saves = mode == OutputMode::Save || mode == OutputMode::Both || autosave;
+    const QByteArray png = image.isNull() ? QByteArray() : encodePng(image);
+    if (png.isEmpty()) {
+      result.error = QStringLiteral("Could not prepare screenshot snapshot");
       return;
     }
-    const QString exportPath = temporaryExportPath();
-    QString error;
-    if (image.isNull() || exportPath.isEmpty() ||
-        !saveTemporarySnapshot(image, exportPath, error)) {
-      result.error = error.isEmpty()
-                         ? QStringLiteral("Could not prepare screenshot snapshot")
-                         : error;
+    // The clipboard and the file have nothing to wait for in each other.
+    QString copyError;
+    QFuture<bool> copied;
+    if (copies)
+      copied = QtConcurrent::run([&] { return copyPngToClipboard(png, copyError); });
+    if (saves)
+      result.saved = savePngToScreenshots(png, result.error, appSlug);
+    if (copies && !copied.result()) {
+      // One failure is all of it: the editor stays, to try again from.
+      if (!result.saved.isEmpty())
+        QFile::remove(std::exchange(result.saved, {}));
+      result.error = copyError;
       return;
     }
-    if (mode == OutputMode::Copy || mode == OutputMode::Both || autosave) {
-      if (!copyPngFileToClipboard(exportPath, error)) {
-        QFile::remove(exportPath);
-        result.error = error;
-        return;
-      }
+    if (saves && result.saved.isEmpty())
+      return;
+    if (mode != OutputMode::CopyAndPreview && !(saves && savedPreview))
+      return;
+    QString previewError;
+    const QString preview = launchPinnedCapture(
+        {.png = png,
+         .card = previewEarly ? QImage() : pinDisplayImage(image),
+         .logicalSize = renderedCaptureLogicalSize(captureCopy, image.size()),
+         .recentId = log.recentId,
+         .savedPath = result.saved},
+        PinLifetime::Timed, previewError, launcher);
+    if (preview.isEmpty()) {
+      result.error =
+          saves ? QStringLiteral("Saved to %1, but could not show its preview: %2")
+                      .arg(result.saved, previewError)
+                : QStringLiteral("Screenshot copied, but could not show its preview: %1")
+                      .arg(previewError);
+      return;
     }
-    if (mode == OutputMode::Save || mode == OutputMode::Both || autosave) {
-      result.saved = moveSnapshotToScreenshots(exportPath, error, appSlug);
-      if (result.saved.isEmpty()) {
-        QFile::remove(exportPath);
-        result.error = error;
-        return;
-      }
-      if (savedPreview || autosave) {
-        const QString preview = launchPinnedCapture(
-            image, renderedCaptureLogicalSize(captureCopy, image.size()), false,
-            PinLifetime::Timed, result.error, launcher, log.recentId, result.saved);
-        if (preview.isEmpty()) {
-          result.error = QStringLiteral("Saved to %1, but could not show its preview: %2")
-                             .arg(result.saved, result.error);
-          return;
-        }
-        result.savedPreview = true;
-        if (document)
-          document->finishSavedPreview(log, result.saved);
-      }
-    } else {
-      QFile::remove(exportPath);
-    }
+    result.savedPreview = saves;
+    if (document && saves)
+      document->finishSavedPreview(log, result.saved);
   }));
 }
 
 void CaptureEditor::completeFinish(const FinishResult &result) {
+  if (!result.card.isNull()) {
+    earlyPreview_ = previewOpener_(result.card);
+    previewOpenedEarly_ = earlyPreview_ != nullptr;
+    if (previewOpenedEarly_)
+      hide();
+    startupTimingMark("preview opened");
+    return;
+  }
+  const bool openedEarly = std::exchange(previewOpenedEarly_, false);
+  if (openedEarly && result.preview.isEmpty()) {
+    // Nothing came of it: back to the editor, which says why.
+    if (earlyPreview_)
+      earlyPreview_->close();
+    show();
+    setFocus(Qt::ActiveWindowFocusReason);
+  } else if (openedEarly) {
+    completePendingPin(earlyPreview_, result.preview);
+  } else if (!result.preview.isEmpty()) {
+    static_cast<void>(launchTurin({QStringLiteral("--preview"), result.preview}));
+  }
   if (!result.error.isEmpty()) {
+    setUpdatesEnabled(true); // enterExport() may have stopped them
     busy_ = false;
     suppressSnapshots_ = result.snapshotsSuppressed;
     if (phase_ == Phase::Export) {
@@ -4706,6 +4776,7 @@ void CaptureEditor::closeEvent(QCloseEvent *event) {
   pendingUntilPictures_ = nullptr;
   if (!event->spontaneous()) {
     QWidget::closeEvent(event);
+    emit closed();
     return;
   }
   // A compositor close of the normal editor window must return its edits to
@@ -7622,7 +7693,8 @@ void CaptureEditor::reopenRecent(int index) {
   reopenWatcher_.setFuture(QtConcurrent::run([recent] {
     ReopenResult result;
     result.recent = recent;
-    if (!result.image.load(recent.sourcePath)) {
+    result.image = readImage(recent.sourcePath);
+    if (result.image.isNull()) {
       result.error = QStringLiteral("Could not load that capture");
       return result;
     }
@@ -7712,11 +7784,6 @@ void CaptureEditor::paintSelect(QPainter &painter) {
     drawStatusPill(painter, rect(), status_);
     return;
   }
-  refreshBackdropCache();
-  {
-    StartupTimingScope timing("blit cached backdrop to overlay");
-    painter.drawPixmap(rect(), dimmedBackdrop_);
-  }
   // An area that is settled: being exported, or picked for a recording.
   const bool exporting = phase_ == Phase::Export || phase_ == Phase::Record;
 
@@ -7730,20 +7797,34 @@ void CaptureEditor::paintSelect(QPainter &painter) {
       : targetWindow
           ? hoveredWindow_ >= 0 && hoveredWindow_ < capture_.windows.size()
           : smartFullscreen || !selection_.isEmpty();
+  QRectF previewHole = selection_;
+  QRectF destHole;
   if (haveHole) {
     const bool previewCoordinates =
         targetWindow || smartFullscreen ||
         (exporting && editedMode_ != CaptureMode::Region);
-    QRectF previewHole = selection_;
     if (targetWindow)
       previewHole = QRectF(capture_.windows.at(hoveredWindow_).rect);
     else if (smartFullscreen)
       previewHole = QRectF(QPointF(), capture_.previewSize);
     else if (!previewCoordinates)
       previewHole = mapWidgetToPreview(selection_);
-    const QRectF destHole = previewCoordinates
-                                ? mapPreviewToWidget(previewHole)
-                                : selection_;
+    destHole = previewCoordinates ? mapPreviewToWidget(previewHole) : selection_;
+  }
+  // The dimmed screen, except behind a hole that shows the screen itself:
+  // the picker opens on the whole monitor, with nothing dimmed to see.
+  const bool wholePixels = QRectF(destHole.toRect()) == destHole;
+  const QRegion dimmed =
+      painter.clipRegion() - (wholePixels ? destHole.toRect() : QRect());
+  if (!dimmed.isEmpty()) {
+    refreshBackdropCache();
+    StartupTimingScope timing("blit cached backdrop to overlay");
+    painter.save();
+    painter.setClipRegion(dimmed);
+    painter.drawPixmap(rect(), dimmedBackdrop_);
+    painter.restore();
+  }
+  if (haveHole) {
     painter.save();
     painter.setClipRect(destHole, Qt::IntersectClip);
     painter.drawImage(destHole, capture_.source, sourceRect(previewHole));
@@ -7780,6 +7861,11 @@ void CaptureEditor::paintSelect(QPainter &painter) {
     painter.drawLine(QPointF(cursor_.x(), 0), QPointF(cursor_.x(), height()));
     painter.drawLine(QPointF(0, cursor_.y()), QPointF(width(), cursor_.y()));
   }
+  paintSelectChrome(painter);
+}
+
+void CaptureEditor::paintSelectChrome(QPainter &painter) {
+  const bool exporting = phase_ == Phase::Export || phase_ == Phase::Record;
   if (!exporting && !recordMode_)
     paintRecents(painter);
   if (phase_ != Phase::Export)
@@ -8498,8 +8584,11 @@ void CaptureEditor::paintEvent(QPaintEvent *event) {
   if (firstPaint) {
     firstPaintReported_ = true;
     startupTimingMark("first overlay paint completed");
-    QTimer::singleShot(0, this, [] {
+    QTimer::singleShot(0, this, [this] {
       startupTimingMark("event loop resumed after first paint");
+      // Ready for the first drag, which dims all but the selection.
+      if (phase_ == Phase::Select && !capture_.source.isNull())
+        refreshBackdropCache();
     });
   }
 }

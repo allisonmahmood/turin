@@ -1,4 +1,5 @@
 #include "backend.h"
+#include "sessions.h"
 #include <QAudioDevice>
 #include <QCameraDevice>
 #include <QColorDialog>
@@ -24,44 +25,12 @@
 #include <unistd.h>
 #include <utility>
 namespace {
-QJsonObject readJson(const QString &path) {
-    QFile f(path);
-    if (!f.open(QIODevice::ReadOnly))
-        return {};
-    return QJsonDocument::fromJson(f.readAll()).object();
-}
 void writeJson(const QString &path, const QJsonObject &o) {
     QSaveFile f(path);
     if (f.open(QIODevice::WriteOnly)) {
         f.write(QJsonDocument(o).toJson());
         f.commit();
     }
-}
-// Where a session's capture was written. Older sessions kept it inside the session.
-QString capturedRecording(const QString &session) {
-    return readJson(session + "/capture.json")["recording"].toString(session + "/recording.mkv");
-}
-// Sessions from before screenshots moved to the capture overlay can't be reopened here.
-bool screenshotSession(const QString &session) {
-    return readJson(session + "/recovery.json")["kind"] == "image";
-}
-// The newest session under `root` that left something to recover: an unfinished edit, or a
-// capture the editor never opened. Empty when there is none.
-QString recoverableSession(const QString &root) {
-    for (const auto &d : QDir(root).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Time)) {
-        const QString dir = d.filePath();
-        if (!readJson(dir + "/recovery.json").isEmpty()
-                ? !screenshotSession(dir)
-                : !readJson(dir + "/capture.json").isEmpty() &&
-                      QFileInfo(capturedRecording(dir)).size() > 1024)
-            return dir;
-    }
-    return {};
-}
-// Where sessions live while they are edited. Discarding one removes it; one left behind by a
-// crash is offered for recovery.
-QString scratchRoot() {
-    return QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + "/scratch";
 }
 // The status shown after an export: its size, plus a warning when a GIF is too big to
 // attach on GitHub or Discord.
@@ -1214,9 +1183,7 @@ void Backend::endSession(bool remove) {
     if (auto answer = std::exchange(pendingReplace, {}))
         answer(true);
 }
-bool Backend::recoverable() {
-    return !recoverableSession(scratchRoot()).isEmpty();
-}
+bool Backend::recoverable() { return !recoverableSession(scratchRoot()).isEmpty(); }
 void Backend::recover() {
     if (m_phase != "idle")
         return;

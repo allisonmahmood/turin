@@ -1,10 +1,10 @@
 /** @fileoverview Auto-scroll injection worker (see scroll-inject.hpp). */
 #include "scroll-inject.hpp"
+#include "hyprctl.hpp"
 
 #include "wlr-virtual-pointer-unstable-v1-client-protocol.h"
 
 #include <QDebug>
-#include <QProcess>
 
 #include <wayland-client.h>
 
@@ -62,13 +62,9 @@ bool sleepUnlessStopped(int ms, const std::atomic<bool> &stop) {
 std::optional<bool> hyprlandNaturalScroll() {
   if (qEnvironmentVariable("HYPRLAND_INSTANCE_SIGNATURE").isEmpty())
     return std::nullopt;
-  QProcess process;
-  process.start(QStringLiteral("hyprctl"),
-                {QStringLiteral("getoption"), QStringLiteral("input:natural_scroll"),
-                 QStringLiteral("-j")});
-  if (!process.waitForFinished(2000) || process.exitCode() != 0)
-    return std::nullopt;
-  const QByteArray out = process.readAllStandardOutput();
+  const QByteArray out =
+      hyprctl({QStringLiteral("-j"), QStringLiteral("getoption"),
+               QStringLiteral("input:natural_scroll")}, 2000).value_or(QByteArray());
   const int key = out.indexOf("\"bool\"");
   if (key < 0)
     return std::nullopt;
