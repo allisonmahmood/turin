@@ -285,7 +285,7 @@ std::optional<StripedPng> parseStriped(QByteArrayView bytes) {
         qFromBigEndian<quint32>(data.data() + size))
       return std::nullopt;
     at += size + 12;
-    if (type == "IHDR" && size == 13) {
+    if (type == "IHDR" && size == 13 && png.size.isEmpty()) {
       const auto width = qFromBigEndian<quint32>(data.data());
       const auto height = qFromBigEndian<quint32>(data.data() + 4);
       // 8-bit RGB or RGBA, not interlaced, at a size QImage can hold.

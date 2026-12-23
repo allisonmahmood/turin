@@ -19,6 +19,7 @@
 #include <QRect>
 #include <QRectF>
 #include <QString>
+#include <QTemporaryFile>
 #include <QVector>
 
 class QFont;
@@ -405,11 +406,25 @@ QImage applyRedactionsScaled(QImage image, const QVector<Annotation> &redactions
                               QString &error,
                               QFileDevice::Permissions permissions = {});
 /**
- * Writes a finished PNG into the screenshots directory as
- * `turin-<yyyy-MM-dd_HH-mm-ss>[-<appSlug>].png`, which appears there whole,
- * and returns its path, or empty with `error` set. The date leads so the
- * folder always sorts chronologically.
+ * A finished PNG on its way into the screenshots directory. It is written there
+ * out of sight, so that whatever may still fail can do so before publish()
+ * names it `turin-<yyyy-MM-dd_HH-mm-ss>[-<appSlug>].png`: other programs watch
+ * that folder, and a file they have seen is no longer Turin's to take back. The
+ * date leads so the folder always sorts chronologically. Without publish() the
+ * file goes with this.
  */
+class StagedScreenshot final {
+public:
+  explicit StagedScreenshot(const QByteArray &png, const QString &appSlug = {});
+  /// The screenshot's path, or empty with `error` set.
+  [[nodiscard]] QString publish(QString &error);
+
+private:
+  QString appSlug_;
+  QTemporaryFile file_;
+  QString error_;
+};
+/** Stages a PNG and publishes it at once. */
 [[nodiscard]] QString savePngToScreenshots(const QByteArray &png, QString &error,
                                            const QString &appSlug = {});
 /** Saves an already-rendered PNG without consuming the live pin's source,

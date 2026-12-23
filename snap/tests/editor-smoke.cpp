@@ -2873,6 +2873,19 @@ bool runPostCaptureChecks(QString &error, bool autosave) {
       error = QStringLiteral("The preview waited for the capture to be copied");
       return false;
     }
+    // Other programs watch that folder: a screenshot may not come and go there.
+    bool published = false;
+    if (copyFails && !QTest::qWaitFor([&] {
+          published |= savedShots() != savedBefore;
+          return editor.isVisible();
+        }, 5000)) {
+      error = QStringLiteral("A failed copy did not bring the editor back");
+      return false;
+    }
+    if (published) {
+      error = QStringLiteral("A screenshot was saved before copying it had worked");
+      return false;
+    }
     editor.waitForExport();
     const QStringList snapshots = QDir(secureRuntimeDirectory())
                                       .entryList({QStringLiteral("pin-*-1-*.png")}, QDir::Files);

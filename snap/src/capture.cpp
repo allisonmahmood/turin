@@ -1345,22 +1345,38 @@ QString shareScreenshot(const QString &path) {
 }
 } // namespace
 
-QString savePngToScreenshots(const QByteArray &png, QString &error,
-                             const QString &appSlug) {
-  const QString targetPath = screenshotTargetPath(error, appSlug);
+StagedScreenshot::StagedScreenshot(const QByteArray &png, const QString &appSlug)
+    : appSlug_(appSlug) {
+  const QString targetPath = screenshotTargetPath(error_, appSlug);
+  if (targetPath.isEmpty())
+    return;
+  // In the same directory, so that publishing it is only a rename.
+  file_.setFileTemplate(
+      QFileInfo(targetPath).dir().filePath(QStringLiteral(".turin-XXXXXX.part")));
+  if (!file_.open() || file_.write(png) != png.size() || !file_.flush())
+    error_ = QStringLiteral("Could not save screenshot to %1: %2")
+                 .arg(targetPath, file_.errorString());
+}
+
+QString StagedScreenshot::publish(QString &error) {
+  error = error_;
+  // Named now: another screenshot may have taken the name since.
+  const QString targetPath =
+      error_.isEmpty() ? screenshotTargetPath(error, appSlug_) : QString();
   if (targetPath.isEmpty())
     return {};
-  // Beside its place, then renamed there: nothing that watches the folder
-  // sees half a screenshot.
-  QTemporaryFile file(QFileInfo(targetPath).dir().filePath(QStringLiteral(".turin-XXXXXX.part")));
-  if (!file.open() || file.write(png) != png.size() || !file.flush() ||
-      !file.rename(targetPath)) {
+  if (!file_.rename(targetPath)) {
     error = QStringLiteral("Could not save screenshot to %1: %2")
-                .arg(targetPath, file.errorString());
+                .arg(targetPath, file_.errorString());
     return {};
   }
-  file.setAutoRemove(false);
+  file_.setAutoRemove(false);
   return shareScreenshot(targetPath);
+}
+
+QString savePngToScreenshots(const QByteArray &png, QString &error,
+                             const QString &appSlug) {
+  return StagedScreenshot(png, appSlug).publish(error);
 }
 
 QString copySnapshotToScreenshots(const QString &sourcePath, QString &error) {

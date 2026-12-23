@@ -4557,17 +4557,19 @@ void CaptureEditor::finish(OutputMode mode) {
     QFuture<bool> copied;
     if (copies)
       copied = QtConcurrent::run([&] { return copyPngToClipboard(png, copyError); });
+    std::optional<StagedScreenshot> file;
     if (saves)
-      result.saved = savePngToScreenshots(png, result.error, appSlug);
+      file.emplace(png, appSlug);
+    // One failure is all of it: the editor stays, to try again from.
     if (copies && !copied.result()) {
-      // One failure is all of it: the editor stays, to try again from.
-      if (!result.saved.isEmpty())
-        QFile::remove(std::exchange(result.saved, {}));
       result.error = copyError;
       return;
     }
-    if (saves && result.saved.isEmpty())
-      return;
+    if (saves) {
+      result.saved = file->publish(result.error);
+      if (result.saved.isEmpty())
+        return;
+    }
     if (mode != OutputMode::CopyAndPreview && !(saves && savedPreview))
       return;
     QString previewError;
