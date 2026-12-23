@@ -2909,6 +2909,38 @@ bool runPostCaptureChecks(QString &error, bool autosave) {
     }
   }
 
+  // Told to quit while still copying, the capture is finished, and the snapshot
+  // its preview never took goes with it.
+  {
+    qputenv("OMACAP_TEST_COPY_SECONDS", "0.3");
+    const auto restoreCopy = qScopeGuard([] { qunsetenv("OMACAP_TEST_COPY_SECONDS"); });
+    QFile::remove(clipboard);
+    std::unique_ptr<QWidget> preview;
+    {
+      CaptureEditor editor(capture, Mode::Fullscreen, QuickOutputMode::CopyAndPreview);
+      editor.setPreviewOpener([&](const QImage &card) {
+        preview.reset(openPendingPin(card, PinLifetime::Timed, [](QWidget &) {}));
+        return preview.get();
+      });
+      editor.resize(800, 600);
+      editor.show();
+      if (!QTest::qWaitFor([&] { return preview != nullptr; }, 5000)) {
+        error = QStringLiteral("The preview waited for the capture to be copied");
+        return false;
+      }
+    }
+    // The worker lets go of it just after saying that it is done.
+    const auto left = [] {
+      return QDir(secureRuntimeDirectory())
+          .entryList({QStringLiteral("pin-*-1-*")}, QDir::Files);
+    };
+    if (!QFile::exists(clipboard) || !QTest::qWaitFor([&] { return left().isEmpty(); }, 2000)) {
+      error = QStringLiteral("Quitting while copying lost the capture or left its snapshot: %1")
+                  .arg(left().join(QLatin1Char(' ')));
+      return false;
+    }
+  }
+
   // The two aliases share one toggle and restore the requested destination,
   // including explicit copy/save modes that do not create a preview.
   for (const QuickOutputMode output : {QuickOutputMode::Copy, QuickOutputMode::Save,

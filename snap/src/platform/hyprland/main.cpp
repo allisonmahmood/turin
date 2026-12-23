@@ -479,15 +479,19 @@ int snapMain(int argc, char **argv) {
     // otherwise follow.
     QApplication::setApplicationDisplayName({});
     QApplication::setQuitOnLastWindowClosed(false);
-    preview.reset(openPendingPin(card, PinLifetime::Timed, [](QWidget &) {
-      QApplication::exit(1);
-    }));
+    // Refused, only the preview goes: the screenshot is still being saved.
+    preview.reset(openPendingPin(card, PinLifetime::Timed,
+                                 [](QWidget &refused) { refused.close(); }));
     if (preview) {
       previewOpen = true;
+      // The picker is gone, so the next capture opens instead of closing it.
+      instanceLock->unlock();
       new CloseWatch(*preview, [&] {
         previewOpen = false;
         if (editorClosed)
           QCoreApplication::quit();
+        else if (owned->isVisible() && !instanceLock->tryLock(0))
+          qWarning("turin: another capture is open too");
       });
     }
     return preview.get();

@@ -22,6 +22,9 @@
 #include <utility>
 
 namespace {
+/// On a window that hides from recordings by itself, for every concealment.
+constexpr char kConcealsItself[] = "turinConcealsItself";
+
 int openPidfd(qint64 pid) {
   return static_cast<int>(::syscall(SYS_pidfd_open, pid, 0));
 }
@@ -122,6 +125,8 @@ void RecordingWatcher::refresh() {
 RecordingConcealment::RecordingConcealment(const RecordingWatcher &recording,
                                            QWidget *self)
     : self_(self) {
+  if (self_)
+    self_->setProperty(kConcealsItself, true);
   qApp->installEventFilter(this);
   connect(&recording, &RecordingWatcher::recordingChanged, this,
           &RecordingConcealment::setConcealed);
@@ -180,7 +185,8 @@ void RecordingConcealment::setConcealed(bool concealed) {
 
 void RecordingConcealment::conceal(QWidget *window) {
   // A window kept off screen for its own reasons stays as it is.
-  if (window == self_ || window->testAttribute(Qt::WA_DontShowOnScreen))
+  if (window->property(kConcealsItself).toBool() ||
+      window->testAttribute(Qt::WA_DontShowOnScreen))
     return;
   // On a visible window this unmaps it, and nothing else.
   window->setAttribute(Qt::WA_DontShowOnScreen, true);

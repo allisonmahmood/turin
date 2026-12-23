@@ -22,6 +22,8 @@ struct RecordDevices {
   QVector<RecordDevice> cameras;
   /// The system's default microphone, or empty.
   QString defaultMic;
+  /// Why they could not be listed, or empty.
+  QString error;
 };
 
 /// Microphones (never a "monitor" source: that is desktop audio) and cameras.

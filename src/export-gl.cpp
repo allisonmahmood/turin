@@ -15,17 +15,17 @@ void main() {
     gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0, 0.0, 1.0);
 })";
 
-// Limited-range YUV to RGB. Chroma is sampled between its texels, where 4:2:0 places it.
+// Limited-range YUV to RGB. Each chroma sample covers its four pixels alike, as FFmpeg has it:
+// blending between them would soften coloured text, and again on the way back to 4:2:0.
 constexpr char toRgb[] = R"(#version 130
 uniform sampler2D planeY, planeU, planeV;
-uniform vec2 size;
 uniform vec4 matrix; // red from V, green from U and V, blue from U
 out vec4 color;
 void main() {
-    vec2 at = gl_FragCoord.xy / size;
-    float y = (texture(planeY, at).r * 255.0 - 16.0) / 219.0;
-    float u = (texture(planeU, at).r * 255.0 - 128.0) / 224.0;
-    float v = (texture(planeV, at).r * 255.0 - 128.0) / 224.0;
+    ivec2 at = ivec2(gl_FragCoord.xy);
+    float y = (texelFetch(planeY, at, 0).r * 255.0 - 16.0) / 219.0;
+    float u = (texelFetch(planeU, at / 2, 0).r * 255.0 - 128.0) / 224.0;
+    float v = (texelFetch(planeV, at / 2, 0).r * 255.0 - 128.0) / 224.0;
     color = vec4(y + matrix.x * v, y - matrix.y * u - matrix.z * v, y + matrix.w * u, 1.0);
 })";
 
@@ -153,7 +153,6 @@ void YuvPicture::upload(const QByteArray &frame) {
         program.setUniformValue("planeY", 0);
         program.setUniformValue("planeU", 1);
         program.setUniformValue("planeV", 2);
-        program.setUniformValue("size", QSizeF(size));
         program.setUniformValue("matrix", matrix == YuvMatrix::Bt709
                                               ? QVector4D(1.5748f, 0.1873f, 0.4681f, 1.8556f)
                                               : QVector4D(1.402f, 0.344136f, 0.714136f, 1.772f));

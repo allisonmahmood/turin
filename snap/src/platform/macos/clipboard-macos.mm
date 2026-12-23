@@ -130,10 +130,11 @@ QImage decodeWithQt(const QByteArray &bytes) {
   QImageReader reader(&buffer);
   const qint64 pixelBytes =
       decodedPixelBytes(QImage::toPixelFormat(reader.imageFormat()).bitsPerPixel());
-  if (const QSize size = reader.size();
-      size.isValid() && !withinDecodeBudget(size.width(), size.height(), pixelBytes))
-    return {};
-  return readImage(bytes);
+  const QSize size = reader.size();
+  // Without a size to go by, only Qt's own reader is safe to try.
+  if (!size.isValid())
+    return reader.read();
+  return withinDecodeBudget(size.width(), size.height(), pixelBytes) ? readImage(bytes) : QImage();
 }
 
 /// Qt first, so a PNG keeps the logical size Turin wrote into it.

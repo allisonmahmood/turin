@@ -42,7 +42,7 @@ void event(const QJsonObject &o) {
     fflush(stdout);
 }
 // Starts mixing the edit's sound into `audio`. False when it has none.
-bool startMix(QProcess &process, const QString &dir, const Edit &edit, const QVector<Span> &runs,
+bool startMix(Ffmpeg &ffmpeg, const QString &dir, const Edit &edit, const QVector<Span> &runs,
               const QString &audio) {
     QStringList inputs;
     for (auto name : QStringList{"mic", "desktop"})
@@ -88,7 +88,7 @@ bool startMix(QProcess &process, const QString &dir, const Edit &edit, const QVe
                                     .arg(length, 0, 'f', 6);
     args << "-filter_complex" << filters.join(';') << "-map" << "[audio]"
          << "-c:a" << "aac" << "-b:a" << "192k" << audio;
-    startFfmpeg(process, args);
+    ffmpeg.start(args);
     return true;
 }
 // How to take a recording's frames as the YUV it is stored in; nothing when they are not the
@@ -138,7 +138,7 @@ int exportRecording(const QString &jobPath) {
         QString video = dir + (gif ? "/export-frames.mkv" : "/export-silent.mp4"),
                 palette = dir + "/export-palette.png", audio = dir + "/export-audio.m4a";
         // The sound and the picture have nothing to wait for in each other.
-        QProcess mixing;
+        Ffmpeg mixing;
         const bool sound = !gif && startMix(mixing, dir, edit, runs, audio);
         QQuickWindow::setGraphicsApi(QSGRendererInterface::OpenGL);
         QSurfaceFormat fmt;
@@ -323,9 +323,9 @@ int exportRecording(const QString &jobPath) {
         delete root;
         control.invalidate();
         if (sound)
-            finishFfmpeg(mixing);
+            mixing.finish();
         event({{"event", "progress"}, {"value", .9}});
-        QProcess final;
+        Ffmpeg final;
         QStringList args = {"-v", "error", "-y", "-i", video};
         if (gif) {
             // diff_mode redraws only the changed rectangle of each frame, which keeps
@@ -338,8 +338,8 @@ int exportRecording(const QString &jobPath) {
                 args << "-i" << audio << "-map" << "0:v:0" << "-map" << "1:a:0";
             args << "-c" << "copy" << "-movflags" << "+faststart" << "-f" << "mp4" << dest;
         }
-        startFfmpeg(final, args);
-        finishFfmpeg(final);
+        final.start(args);
+        final.finish();
         event({{"event", "done"},
                {"frames", index},
                {"wallMs", timer.elapsed()},

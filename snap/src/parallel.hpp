@@ -1,18 +1,37 @@
 /** @fileoverview Splits one image operation over every core. */
 #pragma once
 
-#include <QList>
-#include <QtConcurrent/QtConcurrentMap>
+#include <QThreadPool>
 
-#include <numeric>
+#include <algorithm>
+#include <atomic>
+#include <memory>
 
-/// Runs `work(0)` to `work(count - 1)`, in any order, on this thread and the
-/// global pool's idle ones, and returns once all are done. Safe on a pool
-/// thread: this one works too, so it never waits for a free one.
-template <typename Work> void inParallel(int count, Work work) {
-  if (count == 1)
-    return work(0);
-  QList<int> indices(count);
-  std::iota(indices.begin(), indices.end(), 0);
-  QtConcurrent::blockingMap(indices, [&work](int index) { work(index); });
+/// Runs `work(0)` to `work(count - 1)`, in any order, and returns once all are
+/// done. This thread works through them itself, helped by the global pool's
+/// threads that are idle now. It never waits for one to come free, so work on
+/// the pool can split itself too, on however few cores; QtConcurrent's
+/// blockingMap() only waits, and two of those can wait for each other.
+template <typename Work> void inParallel(int count, const Work &work) {
+  struct Progress {
+    std::atomic<int> next = 0;
+    std::atomic<int> done = 0;
+  };
+  const auto progress = std::make_shared<Progress>();
+  // A helper that starts late finds nothing left and never touches `work`,
+  // which may be gone by then.
+  const auto help = [progress, count, &work] {
+    for (int index = progress->next++; index < count; index = progress->next++) {
+      work(index);
+      if (++progress->done == count)
+        progress->done.notify_one();
+    }
+  };
+  QThreadPool &pool = *QThreadPool::globalInstance();
+  for (int helpers = std::min(count, pool.maxThreadCount()) - 1;
+       helpers > 0 && pool.tryStart(help); --helpers) {
+  }
+  help();
+  for (int done = progress->done; done < count; done = progress->done)
+    progress->done.wait(done);
 }

@@ -3,6 +3,13 @@
 
 #include "png.hpp"
 
+#include <QDeadlineTimer>
+#include <QFuture>
+#include <QImageReader>
+#include <QScopeGuard>
+#include <QThread>
+#include <QThreadPool>
+#include <QtConcurrent/QtConcurrentRun>
 #include <QBuffer>
 #include <QByteArray>
 #include <QColor>
@@ -123,7 +130,59 @@ private:
 };
 } // namespace
 
+/// Pictures are encoded on the pool whose threads then help: none may wait for
+/// one to come free. A failure here is a hang, which the deadline ends.
+bool encodesOnBusyPool(QString &error) {
+  QImage image(1200, 900, QImage::Format_RGB32);
+  image.fill(Qt::darkGreen);
+  for (const int threads : {1, 2}) {
+    // The test's own pool would hide what the global one does.
+    QThreadPool &pool = *QThreadPool::globalInstance();
+    const int before = pool.maxThreadCount();
+    pool.setMaxThreadCount(threads);
+    const auto restore = qScopeGuard([&] { pool.setMaxThreadCount(before); });
+    QList<QFuture<bool>> encoded;
+    for (int copy = 0; copy < 6; ++copy)
+      encoded << QtConcurrent::run([image] { return readImage(encodePng(image)) == image; });
+    const QDeadlineTimer deadline(20000);
+    for (const QFuture<bool> &one : encoded) {
+      while (!one.isFinished() && !deadline.hasExpired())
+        QThread::msleep(1);
+      if (!one.isFinished())
+        qFatal("PNGs encoded on a pool of %d wait for each other", threads);
+      if (!one.result()) {
+        error = QStringLiteral("A PNG encoded on a busy pool lost pixels");
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/// Files that claim more than they hold, or say it twice, are Qt's to judge.
+bool refusesWhatQtRefuses(QString &error) {
+  QImage image(1024, 1024, QImage::Format_RGB32);
+  image.fill(Qt::darkCyan);
+  const QByteArray png = encodePng(image);
+  const QByteArray header = png.sliced(8, 25);
+  const int before = QImageReader::allocationLimit();
+  const auto restore = qScopeGuard([&] { QImageReader::setAllocationLimit(before); });
+  QImageReader::setAllocationLimit(1);
+  if (!readImage(png).isNull()) {
+    error = QStringLiteral("A PNG larger than the allocation limit was decoded");
+    return false;
+  }
+  QImageReader::setAllocationLimit(0);
+  if (!readImage(QByteArray(png).insert(33, header)).isNull()) {
+    error = QStringLiteral("A PNG with two headers was decoded");
+    return false;
+  }
+  return readImage(png) == image;
+}
+
 bool runPngSmoke(QString &error) {
+  if (!encodesOnBusyPool(error) || !refusesWhatQtRefuses(error))
+    return false;
   QRandomGenerator random(71);
   for (const QSize size : {QSize(1, 1), QSize(3, 7), QSize(127, 65)}) {
     QImage source(size, QImage::Format_ARGB32);

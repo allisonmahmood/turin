@@ -39,6 +39,7 @@ class InlineTextEdit;
 class ShortcutGuide;
 class ScrollCapturePanel;
 class PinSnapshotFile;
+class UnclaimedPinSnapshot;
 class OverlaySurface;
 /// Corner radius for the dashed selection box around `annotation`, drawn
 /// `inset` px outside its bounds. A rounded rectangle or text pill inside a
@@ -272,7 +273,7 @@ private:
     /// shows, before anything is encoded (setPreviewOpener()).
     QImage card = {};
     /// The snapshot that preview gets, on the final one.
-    QString preview = {};
+    std::shared_ptr<UnclaimedPinSnapshot> preview = {};
   };
   /// What reopening a shelved capture reads off disk: the full-resolution
   /// source plus its operation log. Loaded on the worker pool, not the UI

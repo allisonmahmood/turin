@@ -5,6 +5,7 @@
 #include <QProcess>
 #include <QSize>
 #include <QStringList>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <exception>
@@ -18,25 +19,31 @@
 // and FFmpeg encoding what was rendered. Each has a thread moving frames through a pipe, so
 // decoding, rendering and encoding overlap instead of taking turns.
 
+// How long rendering waits for FFmpeg to take or give a frame before it counts as stuck.
+constexpr std::chrono::seconds ffmpegPatience{15};
+
 // Hands `T`s from one thread to another, holding at most `room`.
 template <typename T> class Channel {
+    static constexpr std::chrono::hours noLimit{24 * 365};
+
   public:
     explicit Channel(size_t room) : room(room) {}
-    // Waits for room. False once the other side has closed it: stop sending.
-    bool push(T value) {
+    // Waits for room, at most `patience`. False without any, and once the other side has
+    // closed it: stop sending.
+    bool push(T value, std::chrono::seconds patience = noLimit) {
         std::unique_lock lock(mutex);
-        changed.wait(lock, [&] { return closed || items.size() < room; });
-        if (closed)
+        if (!changed.wait_for(lock, patience, [&] { return closed || items.size() < room; }) ||
+            closed)
             return false;
         items.push_back(std::move(value));
         changed.notify_all();
         return true;
     }
-    // Waits for the next one. Nothing once it is closed and empty; throws what it was closed
-    // with, if that was an error.
-    std::optional<T> pop() {
+    // Waits for the next one, at most `patience`. Nothing without one, and once it is closed
+    // and empty; throws what it was closed with, if that was an error.
+    std::optional<T> pop(std::chrono::seconds patience = noLimit) {
         std::unique_lock lock(mutex);
-        changed.wait(lock, [&] { return closed || !items.empty(); });
+        changed.wait_for(lock, patience, [&] { return closed || !items.empty(); });
         if (items.empty()) {
             if (error)
                 std::rethrow_exception(error);
@@ -71,11 +78,28 @@ template <typename T> class Channel {
     std::exception_ptr error;
 };
 
-// Starts `ffmpeg args`, killed when this thread or process ends: an export that is cancelled
-// takes it along.
-void startFfmpeg(QProcess &process, const QStringList &args, std::function<void()> inChild = {});
-// Waits for it to end, however long that takes; throws what it said when it failed.
-void finishFfmpeg(QProcess &process);
+// An FFmpeg run. What it complains about goes to memory, not to a pipe: nobody reads that
+// before the end, and over a damaged recording FFmpeg says enough to fill a pipe, where it
+// would wait for good.
+class Ffmpeg {
+  public:
+    Ffmpeg();
+    ~Ffmpeg();
+    Ffmpeg(const Ffmpeg &) = delete;
+    // Killed when this thread or process ends: an export that is cancelled takes it along.
+    // `inChild` runs in the new process, before FFmpeg does.
+    void start(const QStringList &args, std::function<void()> inChild = {});
+    // Waits for it to end, however long that takes; throws what it said when it failed.
+    void finish();
+    // Ends it, and waits until it has.
+    void stop();
+    // Throws `what` it could not do, with the end of what it said about it.
+    [[noreturn]] void fail(const char *what);
+
+  private:
+    QProcess process;
+    int said;
+};
 
 // A frame of a recording. `repeated` when it is the one before it again, which screens mostly
 // are: nothing moved.
@@ -101,7 +125,7 @@ class FrameSource {
 
   private:
     void read(int fd, qsizetype frameBytes, const Prepare &prepare);
-    QProcess process;
+    Ffmpeg ffmpeg;
     Channel<DecodedFrame> frames{8};
     std::jthread reader;
 };
@@ -122,9 +146,8 @@ class FrameSink {
 
   private:
     void send(int fd);
-    [[noreturn]] void fail();
     const qsizetype frameBytes;
-    QProcess process;
+    Ffmpeg ffmpeg;
     Channel<QByteArray> frames{3}; // empty for the last one again
     std::mutex spareMutex;
     QList<QByteArray> spares;

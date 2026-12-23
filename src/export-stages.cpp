@@ -5,6 +5,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <stdexcept>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <unistd.h>
 #include <utility>
@@ -47,10 +48,21 @@ bool writeAll(int fd, const char *data, qsizetype bytes) {
 }
 } // namespace
 
-void startFfmpeg(QProcess &process, const QStringList &args, std::function<void()> inChild) {
-    process.setChildProcessModifier([inChild = std::move(inChild)] {
+Ffmpeg::Ffmpeg() : said(::memfd_create("ffmpeg", MFD_CLOEXEC)) {
+    if (said < 0)
+        throw std::runtime_error("Could not prepare to run FFmpeg");
+}
+
+Ffmpeg::~Ffmpeg() {
+    stop();
+    ::close(said);
+}
+
+void Ffmpeg::start(const QStringList &args, std::function<void()> inChild) {
+    process.setChildProcessModifier([this, inChild = std::move(inChild)] {
         ::prctl(PR_SET_PDEATHSIG, SIGKILL);
         ::signal(SIGPIPE, SIG_DFL);
+        ::dup2(said, STDERR_FILENO);
         if (inChild)
             inChild();
     });
@@ -61,13 +73,31 @@ void startFfmpeg(QProcess &process, const QStringList &args, std::function<void(
 
 // No timeout: long exports take as long as they take, and cancelling terminates this worker,
 // which kills FFmpeg through PDEATHSIG.
-void finishFfmpeg(QProcess &process) {
+void Ffmpeg::finish() {
     // Waiting for one that has ended already fails, whatever came of it.
     while (process.state() != QProcess::NotRunning)
         process.waitForFinished(-1);
     if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0)
-        throw std::runtime_error(
-            ("FFmpeg: " + process.readAllStandardError().right(3000)).toStdString());
+        fail("FFmpeg");
+}
+
+void Ffmpeg::stop() {
+    if (process.state() == QProcess::NotRunning)
+        return;
+    process.kill();
+    process.waitForFinished();
+}
+
+void Ffmpeg::fail(const char *what) {
+    // It may still be on its last words.
+    if (process.state() != QProcess::NotRunning)
+        process.waitForFinished(5000);
+    QByteArray words(3000, '\0');
+    const off_t end = ::lseek(said, 0, SEEK_END);
+    const ssize_t size =
+        ::pread(said, words.data(), size_t(words.size()), std::max<off_t>(end - words.size(), 0));
+    words.truncate(std::max<ssize_t>(size, 0));
+    throw std::runtime_error((QByteArray(what) + ": " + words).toStdString());
 }
 
 QImage rgbaImage(const QByteArray &pixels, QSize size) {
@@ -81,7 +111,7 @@ QImage rgbaImage(const QByteArray &pixels, QSize size) {
 FrameSource::FrameSource(const QStringList &args, qsizetype frameBytes, Prepare prepare) {
     const Pipe pipe = makePipe();
     try {
-        startFfmpeg(process, args, [fd = pipe.write] { ::dup2(fd, STDOUT_FILENO); });
+        ffmpeg.start(args, [fd = pipe.write] { ::dup2(fd, STDOUT_FILENO); });
     } catch (...) {
         ::close(pipe.read);
         ::close(pipe.write);
@@ -96,10 +126,9 @@ FrameSource::FrameSource(const QStringList &args, qsizetype frameBytes, Prepare 
 
 FrameSource::~FrameSource() {
     // Unblocks the reader, wherever it waits.
-    process.kill();
     frames.cancel();
+    ffmpeg.stop();
     reader.join();
-    process.waitForFinished();
 }
 
 void FrameSource::read(int fd, qsizetype frameBytes, const Prepare &prepare) {
@@ -134,11 +163,9 @@ void FrameSource::read(int fd, qsizetype frameBytes, const Prepare &prepare) {
 }
 
 DecodedFrame FrameSource::next() {
-    if (auto frame = frames.pop())
+    if (auto frame = frames.pop(ffmpegPatience))
         return *std::move(frame);
-    process.waitForFinished(5000);
-    throw std::runtime_error(
-        ("Video decode failed: " + process.readAllStandardError().right(1500)).toStdString());
+    ffmpeg.fail("Video decode failed");
 }
 
 FrameSink::FrameSink(const QStringList &args, qsizetype frameBytes) : frameBytes(frameBytes) {
@@ -146,7 +173,7 @@ FrameSink::FrameSink(const QStringList &args, qsizetype frameBytes) : frameBytes
     ::signal(SIGPIPE, SIG_IGN);
     const Pipe pipe = makePipe();
     try {
-        startFfmpeg(process, args, [fd = pipe.read] { ::dup2(fd, STDIN_FILENO); });
+        ffmpeg.start(args, [fd = pipe.read] { ::dup2(fd, STDIN_FILENO); });
     } catch (...) {
         ::close(pipe.read);
         ::close(pipe.write);
@@ -161,11 +188,9 @@ FrameSink::FrameSink(const QStringList &args, qsizetype frameBytes) : frameBytes
 
 FrameSink::~FrameSink() {
     frames.cancel();
-    if (process.state() != QProcess::NotRunning)
-        process.kill();
+    ffmpeg.stop();
     if (writer.joinable())
         writer.join();
-    process.waitForFinished();
 }
 
 void FrameSink::send(int fd) {
@@ -195,23 +220,17 @@ QByteArray FrameSink::buffer() {
 }
 
 void FrameSink::write(QByteArray frame) {
-    if (!frames.push(std::move(frame)))
-        fail();
+    if (!frames.push(std::move(frame), ffmpegPatience))
+        ffmpeg.fail("FFmpeg");
 }
 
 void FrameSink::repeat() {
-    if (!frames.push({}))
-        fail();
-}
-
-void FrameSink::fail() {
-    process.waitForFinished(5000);
-    throw std::runtime_error(
-        ("FFmpeg: " + process.readAllStandardError().right(3000)).toStdString());
+    if (!frames.push({}, ffmpegPatience))
+        ffmpeg.fail("FFmpeg");
 }
 
 void FrameSink::finish() {
     frames.close();
     writer.join();
-    finishFfmpeg(process);
+    ffmpeg.finish();
 }

@@ -11,24 +11,32 @@
 #include <algorithm>
 
 RecordDevices listRecordDevices() {
+  RecordDevices devices;
   QProcess lister;
   lister.setProcessChannelMode(QProcess::ForwardedErrorChannel);
   lister.start(videoProgram(), {QStringLiteral("--record-devices")});
-  if (!lister.waitForFinished(10000)) {
+  const bool finished = lister.waitForFinished(10000);
+  if (!finished) {
     lister.kill();
     lister.waitForFinished(500);
-    return {};
   }
   const QJsonObject listed =
       QJsonDocument::fromJson(lister.readAllStandardOutput()).object();
-  const auto read = [&listed](const QString &kind) {
-    QVector<RecordDevice> devices;
-    for (const QJsonValue &device : listed.value(kind).toArray())
-      devices.push_back({device[QStringLiteral("id")].toString(),
-                         device[QStringLiteral("label")].toString()});
+  if (!finished || lister.exitStatus() != QProcess::NormalExit || lister.exitCode() != 0 ||
+      !listed.value(QStringLiteral("mics")).isArray() ||
+      !listed.value(QStringLiteral("cameras")).isArray()) {
+    devices.error = QStringLiteral("Could not list microphones and cameras");
     return devices;
+  }
+  const auto read = [&listed](const QString &kind) {
+    QVector<RecordDevice> found;
+    for (const QJsonValue &device : listed.value(kind).toArray())
+      found.push_back({device[QStringLiteral("id")].toString(),
+                         device[QStringLiteral("label")].toString()});
+    return found;
   };
-  RecordDevices devices{read(QStringLiteral("mics")), read(QStringLiteral("cameras")), {}};
+  devices.mics = read(QStringLiteral("mics"));
+  devices.cameras = read(QStringLiteral("cameras"));
   // A monitor source is what the speakers play, not a microphone.
   devices.mics.removeIf([](const RecordDevice &mic) {
     return mic.id.contains(QStringLiteral("monitor"));

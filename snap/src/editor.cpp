@@ -4523,7 +4523,7 @@ void CaptureEditor::finish(OutputMode mode) {
       completion.addResult(shown);
       // The preview is up already: all it needs is its snapshot.
       launcher = [&result](const QString &, const QStringList &arguments) {
-        result.preview = arguments.constLast();
+        result.preview = std::make_shared<UnclaimedPinSnapshot>(arguments.constLast());
         return true;
       };
     }
@@ -4604,16 +4604,16 @@ void CaptureEditor::completeFinish(const FinishResult &result) {
     return;
   }
   const bool openedEarly = std::exchange(previewOpenedEarly_, false);
-  if (openedEarly && result.preview.isEmpty()) {
+  if (openedEarly && !result.preview) {
     // Nothing came of it: back to the editor, which says why.
     if (earlyPreview_)
       earlyPreview_->close();
     show();
     setFocus(Qt::ActiveWindowFocusReason);
   } else if (openedEarly) {
-    completePendingPin(earlyPreview_, result.preview);
-  } else if (!result.preview.isEmpty()) {
-    static_cast<void>(launchTurin({QStringLiteral("--preview"), result.preview}));
+    completePendingPin(earlyPreview_, result.preview->claim());
+  } else if (result.preview) {
+    static_cast<void>(launchTurin({QStringLiteral("--preview"), result.preview->claim()}));
   }
   if (!result.error.isEmpty()) {
     setUpdatesEnabled(true); // enterExport() may have stopped them

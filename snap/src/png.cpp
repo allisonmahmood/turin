@@ -13,6 +13,7 @@
 #include <QColorSpace>
 #include <QFile>
 #include <QImage>
+#include <QImageReader>
 #include <QImageWriter>
 #include <QIODevice>
 #include <QLatin1StringView>
@@ -44,6 +45,11 @@ constexpr char kStripChunk[] = "tuRN";
 /// Filtered bytes per strip: enough to compress well, few enough to stay in
 /// a core's own cache.
 constexpr qsizetype kStripBytes = 256 * 1024;
+
+/// Rows per strip for rows of `stride` filtered bytes.
+constexpr int rowsPerStrip(qsizetype stride) {
+  return int(std::max<qsizetype>(kStripBytes / stride, 1));
+}
 /// The row filters writePng() uses: bytes as they are, which suits flat and
 /// gradient areas, or less the byte above, which suits everything else.
 constexpr uchar kNoFilter = 0;
@@ -196,7 +202,7 @@ bool writePng(const QImage &image, QIODevice &device) {
     return false;
   const int height = direct.height();
   const qsizetype stride = qsizetype(direct.width()) * (alpha ? 4 : 3) + 1;
-  const int stripRows = int(std::clamp<qsizetype>(kStripBytes / stride, 1, height));
+  const int stripRows = std::min(rowsPerStrip(stride), height);
   const int count = (height + stripRows - 1) / stripRows;
   std::vector<Strip> strips(static_cast<std::size_t>(count));
   inParallel(count, [&](int index) {
@@ -227,9 +233,9 @@ bool writePng(const QImage &image, QIODevice &device) {
       !writeChunk(device, "tEXt", QByteArray(kLogicalSizeKey.data(), kLogicalSizeKey.size()) + '\0' +
                                      image.text(kLogicalSizeKey).toLatin1()))
     return false;
-  QByteArray rowsPerStrip(4, '\0');
-  qToBigEndian(static_cast<quint32>(stripRows), rowsPerStrip.data());
-  if (!writeChunk(device, kStripChunk, rowsPerStrip))
+  QByteArray strides(4, '\0');
+  qToBigEndian(static_cast<quint32>(stripRows), strides.data());
+  if (!writeChunk(device, kStripChunk, strides))
     return false;
   quint32 adler = 1;
   for (const Strip &strip : strips) {
@@ -285,7 +291,10 @@ std::optional<StripedPng> parseStriped(QByteArrayView bytes) {
         qFromBigEndian<quint32>(data.data() + size))
       return std::nullopt;
     at += size + 12;
-    if (type == "IHDR" && size == 13 && png.size.isEmpty()) {
+    // One header, and first, as every other reader of the file has it.
+    if ((type == "IHDR" && size == 13) != png.size.isEmpty())
+      return std::nullopt;
+    if (type == "IHDR") {
       const auto width = qFromBigEndian<quint32>(data.data());
       const auto height = qFromBigEndian<quint32>(data.data() + 4);
       // 8-bit RGB or RGBA, not interlaced, at a size QImage can hold.
@@ -300,9 +309,11 @@ std::optional<StripedPng> parseStriped(QByteArrayView bytes) {
     } else if (type == "tEXt" && data.startsWith(kLogicalSizeKey) &&
                size > kLogicalSizeKey.size() && data[kLogicalSizeKey.size()] == '\0') {
       png.logicalSize = QString::fromLatin1(data.sliced(kLogicalSizeKey.size() + 1));
-    } else if (type == QByteArrayView(kStripChunk, 4) && size == 4) {
+    } else if (type == QByteArrayView(kStripChunk, 4) && size == 4 && png.stripRows == 0) {
       const auto rows = qFromBigEndian<quint32>(data.data());
-      if (rows == 0 || rows > quint32(png.size.height()))
+      // Bounds what a strip can take in memory, whatever the file claims.
+      if (rows == 0 || rows > quint32(png.size.height()) ||
+          rows > quint32(rowsPerStrip(qsizetype(png.size.width()) * (png.alpha ? 4 : 3) + 1)))
         return std::nullopt;
       png.stripRows = int(rows);
     } else if (type == "IDAT" && png.stripRows > 0) {
@@ -370,6 +381,10 @@ std::optional<quint32> decodeStrip(QByteArrayView data, bool alpha, QImage &rows
 QImage readStriped(QByteArrayView bytes) {
   const std::optional<StripedPng> png = parseStriped(bytes);
   if (!png)
+    return {};
+  // Too large for the limit Qt's readers keep: theirs to refuse.
+  if (const int limit = QImageReader::allocationLimit();
+      limit > 0 && qint64(png->size.width()) * png->size.height() * 4 > qint64(limit) << 20)
     return {};
   // What Qt decodes the same file to.
   QImage image(png->size, png->alpha ? QImage::Format_ARGB32 : QImage::Format_RGB32);

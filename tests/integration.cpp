@@ -1,4 +1,5 @@
 #include "../src/backend.h"
+#include "../src/export-stages.h"
 #include "../src/exporter.h"
 #include "../src/video-stage.h"
 #include "../src/recording-layout.h"
@@ -514,6 +515,50 @@ class Integration : public QObject {
         waves.clear();
         QTest::qWait(100);
         QVERIFY(waves.data.isEmpty());
+    }
+    // A damaged recording has FFmpeg complain at length, while nothing here reads that.
+    void talkativeFfmpeg() {
+        FrameSource source({"-v", "trace", "-debug_ts", "-f", "lavfi", "-i",
+                            "testsrc2=size=16x16:rate=30:duration=60", "-f", "rawvideo",
+                            "-pix_fmt", "gray", "pipe:1"},
+                           256);
+        for (int frame = 0; frame < 1800; ++frame)
+            source.next();
+        QVERIFY_THROWS_EXCEPTION(std::runtime_error, source.next());
+    }
+    // Red against blue, on 4:2:0's own grid: an export at the recording's size keeps the edge.
+    void colouredEdgesStaySharp() {
+        const auto file = [](const char *name) {
+            return QDir::current().absoluteFilePath(QString("tests/out/") + name);
+        };
+        const auto ffmpeg = [](const QStringList &args) {
+            QProcess process;
+            process.start("ffmpeg", QStringList{"-v", "error", "-y"} + args);
+            return process.waitForFinished(15000) && process.exitCode() == 0
+                       ? std::optional(process.readAllStandardOutput())
+                       : std::nullopt;
+        };
+        QVERIFY(ffmpeg({"-f", "lavfi", "-i",
+                        "color=red:size=640x360:rate=30:duration=1,drawbox=x=320:w=320:h=360:"
+                        "color=blue:t=fill,format=yuv420p",
+                        "-c:v", "ffv1", file("edges.mkv")}));
+        Theme t;
+        Frames f;
+        Backend b(&t, &f);
+        b.loadFile(file("edges.mkv"));
+        QTRY_COMPARE_WITH_TIMEOUT(b.phase(), QString("editor"), 10000);
+        QFile::remove(file("edges.mp4"));
+        b.setValue("padding", 0);
+        b.startExport(file("edges.mp4"), false, 640, 30, 18);
+        QTRY_COMPARE_WITH_TIMEOUT(b.phase(), QString("editor"), 30000);
+        const auto frame = ffmpeg({"-i", file("edges.mp4"), "-frames:v", "1", "-vf",
+                                   "extractplanes=u,crop=4:1:158:90", "-f", "rawvideo", "-"});
+        QVERIFY(frame);
+        const auto u = [&](int at) { return int(uchar(frame->at(at))); };
+        qInfo("U across the edge: %d %d %d %d", u(0), u(1), u(2), u(3));
+        QVERIFY2(std::abs(u(1) - u(0)) < 8 && std::abs(u(3) - u(2)) < 8 && u(2) - u(1) > 120,
+                 "The edge between two colours bled");
+        b.discard();
     }
     void splitExport() {
         Theme t;
