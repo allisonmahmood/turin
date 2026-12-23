@@ -252,9 +252,6 @@ int snapMain(int argc, char **argv) {
     resolved = resolveCaptureRequest(startupParser);
   std::optional<QLockFile> instanceLock;
   std::optional<ScreenGrab> screen(std::in_place);
-  // Reading the system's fonts is most of what loading Turin's takes. Qt's
-  // font database picks up what this has read.
-  QFuture<void> fonts = QtConcurrent::run([] { FcInit(); });
   if (resolved && !resolved->pin) {
     const QString runtime = secureRuntimeDirectory();
     startupTimingMark("runtime directory ready");
@@ -286,6 +283,12 @@ int snapMain(int argc, char **argv) {
     if (!resolved->editingImage() && ScreenGrab::beforeQt())
       screen->start(!instantOutput(*resolved));
   }
+  // Reading the system's fonts is most of what loading Turin's takes. Qt's
+  // font database picks up what this has read. Not for a command line that
+  // ends here: it would exit in the middle of it.
+  QFuture<void> fonts;
+  if (resolved)
+    fonts = QtConcurrent::run([] { FcInit(); });
   // Window::get below gives only the capture surface a layer-shell role.
   // Dialogs and pinned windows keep Qt's normal xdg-shell integration.
   qunsetenv("QT_WAYLAND_SHELL_INTEGRATION");
@@ -477,12 +480,15 @@ int snapMain(int argc, char **argv) {
   editor.setPreviewOpener([&](const QImage &card) {
     // Hyprland knows a pin by its exact title, which the app's name would
     // otherwise follow.
+    const QString name = QApplication::applicationDisplayName();
     QApplication::setApplicationDisplayName({});
-    QApplication::setQuitOnLastWindowClosed(false);
     // Refused, only the preview goes: the screenshot is still being saved.
     preview.reset(openPendingPin(card, PinLifetime::Timed,
                                  [](QWidget &refused) { refused.close(); }));
-    if (preview) {
+    if (!preview) {
+      QApplication::setApplicationDisplayName(name);
+    } else {
+      QApplication::setQuitOnLastWindowClosed(false);
       previewOpen = true;
       // The picker is gone, so the next capture opens instead of closing it.
       instanceLock->unlock();

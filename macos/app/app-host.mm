@@ -736,8 +736,10 @@ Completion answering(std::shared_ptr<HandoffAnswer> answer) {
 /// user first asks for text, at a low priority and in a process of its own:
 /// what the models take in memory goes with it.
 void warmTextRecognitionOnce() {
-  const QString marker =
-      QDir(platformStateRoot()).filePath(u"omacap/text-recognition-ready"_s);
+  const QString state = platformStateRoot();
+  if (state.isEmpty())
+    return;
+  const QString marker = QDir(state).filePath(u"omacap/text-recognition-ready"_s);
   const QByteArray system =
       QString::fromNSString(NSProcessInfo.processInfo.operatingSystemVersionString).toUtf8();
   if (QFile file(marker); file.open(QIODevice::ReadOnly) && file.readAll() == system)
@@ -758,9 +760,13 @@ void warmTextRecognitionOnce() {
     if (QSaveFile file(marker); file.open(QIODevice::WriteOnly) && file.write(system) > 0)
       file.commit();
   };
-  if (NSError *error = nil; ![task launchAndReturnError:&error])
+  if (NSError *error = nil; ![task launchAndReturnError:&error]) {
     qWarning().noquote() << "Could not prepare text recognition:"
                          << QString::fromNSString(error.localizedDescription);
+    return;
+  }
+  // It goes with the app, which an update may be about to replace.
+  QObject::connect(qApp, &QCoreApplication::aboutToQuit, qApp, [task] { [task terminate]; });
 }
 
 /// Only that pin goes when the desktop refuses it, where Linux ends its

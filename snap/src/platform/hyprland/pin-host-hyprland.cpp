@@ -23,6 +23,8 @@
 #include <Qt>
 #include <QtConcurrent/QtConcurrentRun>
 
+#include <cerrno>
+
 #include <fcntl.h>
 #include <linux/input.h>
 #include <unistd.h>
@@ -110,7 +112,8 @@ void configureWindow(QWidget &pin) {
     ssize_t size = 0;
     while ((size = ::read(events, part, sizeof(part))) > 0)
       pending.append(part, size);
-    if (size == 0) // Hyprland has gone.
+    // Hyprland has gone. Any other failure would only repeat, at once.
+    if (size == 0 || (errno != EAGAIN && errno != EINTR))
       readable->setEnabled(false);
     const qsizetype complete = pending.lastIndexOf('\n') + 1;
     if (pending.startsWith("configreloaded>>") ||

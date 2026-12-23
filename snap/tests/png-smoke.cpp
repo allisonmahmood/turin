@@ -25,6 +25,10 @@
 #include <QtEndian>
 #include <QtMinMax>
 
+#include <libdeflate.h>
+
+#include <initializer_list>
+
 namespace {
 QByteArray imageData(const QByteArray &png) {
   QByteArray data;
@@ -159,12 +163,52 @@ bool encodesOnBusyPool(QString &error) {
   return true;
 }
 
-/// Files that claim more than they hold, or say it twice, are Qt's to judge.
+/// One PNG chunk around `data`, with the checksum that belongs to it.
+QByteArray chunk(QByteArrayView type, const QByteArray &data) {
+  QByteArray bytes(4, '\0');
+  qToBigEndian(quint32(data.size()), bytes.data());
+  bytes += type.toByteArray() + data;
+  QByteArray checksum(4, '\0');
+  qToBigEndian(quint32(libdeflate_crc32(0, bytes.constData() + 4, std::size_t(bytes.size()) - 4)),
+               checksum.data());
+  return bytes + checksum;
+}
+
+QByteArray bigEndian(std::initializer_list<quint32> values) {
+  QByteArray bytes(qsizetype(values.size()) * 4, '\0');
+  for (char *out = bytes.data(); const quint32 value : values) {
+    qToBigEndian(value, out);
+    out += 4;
+  }
+  return bytes;
+}
+
+/// Files that claim more than they hold, say it twice or in another order are
+/// Qt's to judge, whatever their checksums say.
 bool refusesWhatQtRefuses(QString &error) {
+  const QByteArray signature = QByteArrayLiteral("\x89PNG\r\n\x1a\n");
+  const auto header = [](quint32 width, quint32 height) {
+    return chunk("IHDR", bigEndian({width, height}) + QByteArray("\x08\x02\0\0\0", 5));
+  };
+  const auto rows = [](quint32 count) { return chunk("tuRN", bigEndian({count})); };
+  const QByteArray end = chunk("IEND", {});
+  const QByteArray few("\x78\x01\x03\x00", 4);
+  for (const QByteArray &crafted :
+       {signature + rows(0x7F000001) + header(1, 1 << 24) + end,
+        signature + rows(0x7FFFFFFF) + header(2000, 2000) + chunk("IDAT", bigEndian({1})) + end,
+        signature + header(16384, 16384) + rows(5) + rows(16384) + chunk("IDAT", few) +
+            chunk("IDAT", bigEndian({1})) + end,
+        signature + header(1 << 24, 1) + rows(1) + chunk("IDAT", few) +
+            chunk("IDAT", bigEndian({1})) + end}) {
+    if (!readImage(crafted).isNull()) {
+      error = QStringLiteral("A crafted PNG of %1 bytes was decoded").arg(crafted.size());
+      return false;
+    }
+  }
   QImage image(1024, 1024, QImage::Format_RGB32);
   image.fill(Qt::darkCyan);
   const QByteArray png = encodePng(image);
-  const QByteArray header = png.sliced(8, 25);
+  const QByteArray headerOfIt = png.sliced(8, 25);
   const int before = QImageReader::allocationLimit();
   const auto restore = qScopeGuard([&] { QImageReader::setAllocationLimit(before); });
   QImageReader::setAllocationLimit(1);
@@ -173,7 +217,7 @@ bool refusesWhatQtRefuses(QString &error) {
     return false;
   }
   QImageReader::setAllocationLimit(0);
-  if (!readImage(QByteArray(png).insert(33, header)).isNull()) {
+  if (!readImage(QByteArray(png).insert(33, headerOfIt)).isNull()) {
     error = QStringLiteral("A PNG with two headers was decoded");
     return false;
   }

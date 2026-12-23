@@ -14521,8 +14521,11 @@ int main(int argc, char **argv) {
     const QStringList savedFiles =
         QDir(QDir(outputDirectory).absoluteFilePath(QStringLiteral("saved")))
             .entryList({QStringLiteral("*.png")}, QDir::Files);
-    if (finishEditor.isVisible() || savedFiles.size() != 1)
+    if (finishEditor.isVisible() || savedFiles.size() != 1) {
+      qWarning("Saving from the editor: visible %d, %lld files", finishEditor.isVisible(),
+               static_cast<long long>(savedFiles.size()));
       return 60;
+    }
     savedPath = QDir(QDir(outputDirectory).absoluteFilePath(QStringLiteral("saved")))
                     .filePath(savedFiles.constFirst());
     if (QImage(savedPath).convertToFormat(QImage::Format_ARGB32) !=

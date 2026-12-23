@@ -1,5 +1,6 @@
 #include "export-stages.h"
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <csignal>
 #include <cstring>
@@ -140,6 +141,8 @@ void FrameSource::read(int fd, qsizetype frameBytes, const Prepare &prepare) {
         for (;;) {
             const auto idle = std::ranges::find_if(
                 buffers, [](const QByteArray &buffer) { return buffer.isDetached(); });
+            // isDetached() does not order the other side's last reads before our writes.
+            std::atomic_thread_fence(std::memory_order_acquire);
             QByteArray pixels = idle != buffers.end() ? std::exchange(*idle, QByteArray())
                                                       : QByteArray(frameBytes, Qt::Uninitialized);
             if (!readAll(fd, reinterpret_cast<uchar *>(pixels.data()), frameBytes))
