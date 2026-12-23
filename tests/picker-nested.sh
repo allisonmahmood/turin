@@ -132,7 +132,10 @@ turin_here() {
     XDG_CACHE_HOME="$run/cache" TMPDIR="$run/tmp" OMACAP_RUNTIME_DIR="$run/runtime" \
     QT_QPA_PLATFORM=wayland "$turin" "$@" >"$run/second.log" 2>&1
 }
-! turin_here -copy || { echo "FAIL: turin -copy is no usage error" >&2; exit 1; }
+for usage in -copy '--file -qdebug'; do
+  # shellcheck disable=SC2086 # two arguments
+  ! turin_here $usage || { echo "FAIL: turin $usage is no usage error" >&2; exit 1; }
+done
 turin_here --help-all
 sleep 0.3
 [[ $(overlay_on) == PICKER-B ]] ||

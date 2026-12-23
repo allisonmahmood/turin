@@ -10,7 +10,6 @@
 #include <QUrl>
 
 #include <algorithm>
-#include <array>
 
 QString resolveLocalImagePath(const QString &target) {
   if (target.isEmpty())
@@ -31,24 +30,13 @@ QString resolveLocalImagePath(const QString &target) {
   return file.isFile() ? file.absoluteFilePath() : QString{};
 }
 
-namespace {
-/// Options of Qt's own, which QApplication takes off the command line: those
-/// with a value, and those without.
-constexpr std::array kQtValueOptions{"platform", "platformpluginpath", "platformtheme",
-                                     "plugin", "qmljsdebugger", "qwindowgeometry",
-                                     "qwindowicon", "qwindowtitle", "session",
-                                     "style", "stylesheet"};
-constexpr std::array kQtFlags{"reverse", "widgetcount"};
-} // namespace
-
-bool mentionsQtOption(const QStringList &arguments) {
-  return std::ranges::any_of(arguments, [](const QString &argument) {
+bool readsTheSameAfterQt(const QCommandLineParser &parsed, const QStringList &arguments) {
+  const QStringList known = parsed.optionNames();
+  return std::ranges::none_of(arguments.sliced(1), [&known](const QString &argument) {
     if (!argument.startsWith(QLatin1Char('-')))
       return false;
-    const qsizetype start = argument.startsWith(QLatin1String("--")) ? 2 : 1;
-    const QString name = argument.sliced(start).section(QLatin1Char('='), 0, 0);
-    const auto named = [&name](const char *option) { return name == QLatin1String(option); };
-    return std::ranges::any_of(kQtValueOptions, named) || std::ranges::any_of(kQtFlags, named);
+    const qsizetype dashes = argument.startsWith(QLatin1String("--")) ? 2 : 1;
+    return !known.contains(argument.sliced(dashes).section(QLatin1Char('='), 0, 0));
   });
 }
 
@@ -57,13 +45,16 @@ void configureCaptureCommandLine(QCommandLineParser &parser, bool beforeQt) {
   // the early shell-role parse too, without exposing or applying them here.
   if (beforeQt) {
     parser.setSingleDashWordOptionMode(QCommandLineParser::ParseAsLongOptions);
-    for (const char *name : kQtValueOptions) {
+    for (const char *name : {"platform", "platformpluginpath", "platformtheme",
+                             "plugin", "qmljsdebugger", "qwindowgeometry",
+                             "qwindowicon", "qwindowtitle", "session",
+                             "style", "stylesheet"}) {
       QCommandLineOption option(QString::fromLatin1(name), QString(),
                                  QStringLiteral("value"));
       option.setFlags(QCommandLineOption::HiddenFromHelp);
       parser.addOption(option);
     }
-    for (const char *name : kQtFlags) {
+    for (const char *name : {"reverse", "widgetcount"}) {
       QCommandLineOption option(QString::fromLatin1(name));
       option.setFlags(QCommandLineOption::HiddenFromHelp);
       parser.addOption(option);

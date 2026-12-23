@@ -257,7 +257,7 @@ int snapMain(int argc, char **argv) {
   // command line gets wrong, the parser below reports.
   std::expected<CaptureRequest, CaptureRequestError> resolved =
       std::unexpected(CaptureRequestError{});
-  if (plainParser.parse(rawArguments) && !mentionsQtOption(rawArguments) &&
+  if (plainParser.parse(rawArguments) && readsTheSameAfterQt(plainParser, rawArguments) &&
       !plainParser.isSet(QStringLiteral("help")) &&
       !plainParser.isSet(QStringLiteral("help-all")) &&
       !plainParser.isSet(QStringLiteral("version")))

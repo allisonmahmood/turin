@@ -10,7 +10,9 @@ QString resolveLocalImagePath(const QString &target);
 class QCommandLineParser;
 /** Shared by the pre-QApplication shell choice and normal CLI validation. */
 void configureCaptureCommandLine(QCommandLineParser &parser, bool beforeQt = false);
-/** Whether QApplication would take something off this command line, even what
- *  looks like the value of an option: only Qt then knows what is left. */
-[[nodiscard]] bool mentionsQtOption(const QStringList &arguments);
+/** Whether `arguments`, as `parsed`, mean the same once QApplication has taken
+ *  its own options off them. It would take -reverse even where that reads as
+ *  the value of --file, so everything with a dash has to be an option here. */
+[[nodiscard]] bool readsTheSameAfterQt(const QCommandLineParser &parsed,
+                                       const QStringList &arguments);
 bool windowedEditorRequested(const QCommandLineParser &parser, bool defaultWindow);
