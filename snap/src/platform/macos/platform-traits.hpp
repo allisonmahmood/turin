@@ -11,7 +11,7 @@
 #include <utility>
 
 /// Recording from the picker's record mode.
-inline constexpr bool kPlatformRecord = false;
+inline constexpr bool kPlatformRecord = true;
 /// Scroll capture (S in the picker).
 inline constexpr bool kPlatformScrollCapture = false;
 /// The modifier of the desktop's window chords, such as ⌘W to close. Qt

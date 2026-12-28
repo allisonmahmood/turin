@@ -2,7 +2,13 @@
 #include "backend.h"
 #include "chrome-items.h"
 #include "theme.h"
+#ifdef Q_OS_MACOS
+#include "inactive-hover.hpp"
+#include "macos/video-windows.h"
+#else
 #include <LayerShellQt/Window>
+#endif
+#include <QCursor>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
@@ -20,6 +26,40 @@
 #include <utility>
 
 namespace {
+constexpr int cardMargin = 14; // Omasnap's corner margin for previews.
+
+// Puts a window in the corner of `screen`, where no compositor finds it a place.
+void placeInCorner(QQuickWindow *window, QScreen *screen) {
+    const QRect area = screen->availableGeometry();
+    window->setScreen(screen);
+    window->setPosition(area.right() - cardMargin - window->width(),
+                        area.bottom() - cardMargin - window->height());
+}
+
+#ifdef Q_OS_MACOS
+// A window like any other app's to start with, which can go behind what the user looks something
+// up in. W covers the screen instead.
+constexpr bool windowedByDefault = true;
+
+void registerWindowRules(QObject *) {}
+
+// The card goes to the screen the pointer is on, and takes the keyboard only once it is clicked.
+// What makes it float comes once it is shown (showSurfaces()).
+void placeCard(QQuickWindow *window) {
+    window->setFlags(Qt::Tool | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint);
+    QScreen *under = QGuiApplication::screenAt(QCursor::pos());
+    placeInCorner(window, under ? under : QGuiApplication::primaryScreen());
+}
+void placeOverlay(QQuickWindow *window) {
+    window->setFlags(Qt::Window | Qt::FramelessWindowHint);
+    window->setGeometry(QGuiApplication::primaryScreen()->geometry());
+}
+// Every chooser is the system's own, and comes up over a window. Not over the overlay.
+bool overlayYields() { return true; }
+void setOverlayKeyboard(QQuickWindow *, bool) {}
+#else
+constexpr bool windowedByDefault = false;
+
 bool onWayland() {
     return QGuiApplication::platformName() == "wayland";
 }
@@ -27,6 +67,8 @@ bool onWayland() {
 // Registered before anything maps, as Omasnap does: without a rule Hyprland tiles the
 // floating editor and the independent choosers, and fades them when unfocused.
 void registerWindowRules(QObject *owner) {
+    if (!onWayland())
+        return;
     auto hyprctl = new QProcess(owner);
     QObject::connect(hyprctl, &QProcess::finished, hyprctl, &QObject::deleteLater);
     QObject::connect(hyprctl, &QProcess::errorOccurred, hyprctl, &QObject::deleteLater);
@@ -40,6 +82,48 @@ void registerWindowRules(QObject *owner) {
                             "opacity = 1 })"});
 }
 
+void placeCard(QQuickWindow *window) {
+    if (!onWayland()) {
+        window->setFlag(Qt::FramelessWindowHint);
+        return placeInCorner(window, QGuiApplication::primaryScreen());
+    }
+    // A layer in the focused monitor's corner that never takes the keyboard on its
+    // own; hovering or clicking it does.
+    auto layer = LayerShellQt::Window::get(window);
+    layer->setScope("turin-card");
+    layer->setLayer(LayerShellQt::Window::LayerTop);
+    layer->setAnchors({LayerShellQt::Window::AnchorBottom, LayerShellQt::Window::AnchorRight});
+    layer->setMargins({0, 0, cardMargin, cardMargin});
+    layer->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityOnDemand);
+    layer->setActivateOnShow(false);
+    layer->setWantsToBeOnActiveScreen(true);
+}
+void placeOverlay(QQuickWindow *window) {
+    if (!onWayland()) {
+        window->setFlag(Qt::FramelessWindowHint);
+        window->setGeometry(QGuiApplication::primaryScreen()->geometry());
+        return;
+    }
+    auto layer = LayerShellQt::Window::get(window);
+    layer->setScope("turin");
+    layer->setLayer(LayerShellQt::Window::LayerOverlay);
+    layer->setAnchors({LayerShellQt::Window::AnchorTop, LayerShellQt::Window::AnchorBottom,
+                       LayerShellQt::Window::AnchorLeft, LayerShellQt::Window::AnchorRight});
+    layer->setExclusiveZone(-1);
+    layer->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityExclusive);
+    layer->setWantsToBeOnActiveScreen(true);
+}
+// A normal dialog can't appear above an exclusive overlay layer, and Hyprland would hand
+// the keyboard back to the app underneath if the overlay returned while the chooser was
+// still being torn down.
+bool overlayYields() { return onWayland(); }
+void setOverlayKeyboard(QQuickWindow *window, bool exclusive) {
+    LayerShellQt::Window::get(window)->setKeyboardInteractivity(
+        exclusive ? LayerShellQt::Window::KeyboardInteractivityExclusive
+                  : LayerShellQt::Window::KeyboardInteractivityNone);
+}
+#endif
+
 QString uniquePath(const QString &stem, const QString &suffix) {
     QString path = stem + suffix;
     for (int i = 2; QFile::exists(path); ++i)
@@ -50,7 +134,7 @@ QString uniquePath(const QString &stem, const QString &suffix) {
 
 VideoStage::VideoStage(QQmlEngine &engine, Backend &backend, Theme &theme)
     : engine(engine), backend(backend), editorComponent(&engine), cardComponent(&engine),
-      lastPhase(backend.phase()), m_windowed(QSettings().value("editor/window", false).toBool()) {
+      lastPhase(backend.phase()), m_windowed(QSettings().value("editor/window", windowedByDefault).toBool()) {
     registerChromeTypes();
     // The overlay dims the desktop rather than covering it, and the card has round corners.
     QQuickWindow::setDefaultAlphaBuffer(true);
@@ -61,8 +145,7 @@ VideoStage::VideoStage(QQmlEngine &engine, Backend &backend, Theme &theme)
     // A new recording shows the card; recordingFinished() comes with its move to "editor".
     connect(&backend, &Backend::recordingFinished, this, [this] { recordingDone = true; });
     connect(&backend, &Backend::replaceRequested, this, &VideoStage::askReplace);
-    if (onWayland())
-        registerWindowRules(this);
+    registerWindowRules(this);
 }
 
 VideoStage::~VideoStage() {
@@ -163,28 +246,10 @@ void VideoStage::showCard(const QString &kind) {
         cardHost->installEventFilter(this);
         cardHost->resize(qCeil(cardItem->implicitWidth()), qCeil(cardItem->implicitHeight()));
         cardItem->setParentItem(cardHost->contentItem());
-        constexpr int margin = 14; // Omasnap's corner margin for previews.
-        if (onWayland()) {
-            // A layer in the focused monitor's corner that never takes the keyboard on its
-            // own; hovering or clicking it does.
-            auto layer = LayerShellQt::Window::get(cardHost);
-            layer->setScope("turin-card");
-            layer->setLayer(LayerShellQt::Window::LayerTop);
-            layer->setAnchors({LayerShellQt::Window::AnchorBottom,
-                               LayerShellQt::Window::AnchorRight});
-            layer->setMargins({0, 0, margin, margin});
-            layer->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityOnDemand);
-            layer->setActivateOnShow(false);
-            layer->setWantsToBeOnActiveScreen(true);
-        } else {
-            cardHost->setFlag(Qt::FramelessWindowHint);
-            const QRect area = QGuiApplication::primaryScreen()->availableGeometry();
-            cardHost->setPosition(area.right() - margin - cardHost->width(),
-                                  area.bottom() - margin - cardHost->height());
-        }
+        placeCard(cardHost);
     }
     if (!recordingPhase())
-        cardHost->show();
+        showSurfaces();
 }
 
 void VideoStage::closeCard() {
@@ -252,18 +317,8 @@ void VideoStage::hostEditor() {
     if (m_windowed) {
         window->setMinimumSize({1000, 680});
         window->resize(1280, 850);
-    } else if (onWayland()) {
-        auto layer = LayerShellQt::Window::get(window);
-        layer->setScope("turin");
-        layer->setLayer(LayerShellQt::Window::LayerOverlay);
-        layer->setAnchors({LayerShellQt::Window::AnchorTop, LayerShellQt::Window::AnchorBottom,
-                           LayerShellQt::Window::AnchorLeft, LayerShellQt::Window::AnchorRight});
-        layer->setExclusiveZone(-1);
-        layer->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityExclusive);
-        layer->setWantsToBeOnActiveScreen(true);
     } else {
-        window->setFlag(Qt::FramelessWindowHint);
-        window->setGeometry(QGuiApplication::primaryScreen()->geometry());
+        placeOverlay(window);
     }
     editorItem->setParentItem(window->contentItem());
     editorHost = window;
@@ -273,6 +328,9 @@ void VideoStage::hostEditor() {
 
 void VideoStage::closeEditor() {
     editorOpen = false;
+#ifdef Q_OS_MACOS
+    setInDock(false);
+#endif
     reportUi();
     destroyHost(editorHost);
     // The next session starts with a fresh editor. This often runs from one of its own
@@ -294,12 +352,23 @@ void VideoStage::destroyHost(QPointer<QQuickWindow> &host) {
 
 void VideoStage::showSurfaces() {
     if (editorOpen && editorHost && !editorHost->isVisible() && !choosing) {
+#ifdef Q_OS_MACOS
+        setInDock(true);
+#endif
         editorHost->show();
         editorHost->requestActivate();
         editorItem->forceActiveFocus();
+#ifdef Q_OS_MACOS
+        m_windowed ? bringForward(*editorHost) : coverScreen(*editorHost);
+#endif
     }
-    if (cardHost && !cardHost->isVisible())
+    if (cardHost && !cardHost->isVisible()) {
         cardHost->show();
+#ifdef Q_OS_MACOS
+        floatWindow(*cardHost, Float::Card);
+        hoverWhileInactive(*cardHost);
+#endif
+    }
 }
 
 void VideoStage::hideSurfaces() {
@@ -315,6 +384,10 @@ void VideoStage::reportUi() {
 }
 
 bool VideoStage::eventFilter(QObject *watched, QEvent *event) {
+#ifdef Q_OS_MACOS
+    if (event->type() == QEvent::MouseButtonPress && watched == cardHost)
+        takeKeyboard(*cardHost);
+#endif
     if (event->type() != QEvent::Close)
         return false;
     // Closing the editor's window asks as Escape does, so unexported edits are not lost.
@@ -327,14 +400,10 @@ bool VideoStage::eventFilter(QObject *watched, QEvent *event) {
 }
 
 void VideoStage::handOff(const std::function<void()> &choose) {
-    // A normal dialog can't appear above an exclusive overlay layer, and Hyprland would hand
-    // the keyboard back to the app underneath if the overlay returned while the chooser was
-    // still being torn down.
-    const bool overlay = editorHost && !m_windowed && onWayland();
+    const bool overlay = editorHost && !m_windowed && overlayYields();
     if (overlay) {
         choosing = true;
-        LayerShellQt::Window::get(editorHost)
-            ->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityNone);
+        setOverlayKeyboard(editorHost, false);
         editorHost->hide();
     }
     choose();
@@ -344,8 +413,7 @@ void VideoStage::handOff(const std::function<void()> &choose) {
         choosing = false;
         if (!editorHost || recordingPhase())
             return;
-        LayerShellQt::Window::get(editorHost)
-            ->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityExclusive);
+        setOverlayKeyboard(editorHost, true);
         showSurfaces();
     });
 }
@@ -372,6 +440,11 @@ void VideoStage::exportNow(bool gif, int width, int fps, int quality) {
 }
 
 void VideoStage::reveal(const QString &path) {
+#ifdef Q_OS_MACOS
+    if (!path.isEmpty()) // selected, in Finder
+        QProcess::startDetached("open", {"-R", path});
+    return;
+#endif
     if (!path.isEmpty())
         QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
 }

@@ -12,7 +12,6 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QEvent>
-#include <QSaveFile>
 #include <QWindow>
 #include <signal.h>
 #include <sys/prctl.h>
@@ -128,7 +127,7 @@ Recorder::Recorder(QObject *parent) : QObject(parent) {
         countdownTimer.stop();
         guard.reset();
         chrome.reset();
-        removeMarker();
+        removeRecordingMarker();
         // A recording cut short keeps whatever media was written, for the editor to recover.
         const bool recorded = recording && QFileInfo(output).size() > 1024;
         if (!recorded)
@@ -141,7 +140,7 @@ Recorder::Recorder(QObject *parent) : QObject(parent) {
             return;
         guard.reset();
         chrome.reset();
-        removeMarker();
+        removeRecordingMarker();
         setState(State::Idle);
         emit finished(false, "Could not start the recording worker.");
     });
@@ -159,7 +158,7 @@ Recorder::~Recorder() {
         }
     }
     if (worker.state() == QProcess::NotRunning)
-        removeMarker();
+        removeRecordingMarker();
 }
 
 QString Recorder::start(const RecordRequest &next, const QString &path, bool synthetic) {
@@ -178,14 +177,14 @@ QString Recorder::start(const RecordRequest &next, const QString &path, bool syn
         display = *current;
     }
     // First of all: while the marker lists this process, no other Turin surface shows.
-    if (const QString problem = publishMarker({QCoreApplication::applicationPid()});
+    if (const QString problem = publishRecordingMarker({QCoreApplication::applicationPid()});
         !problem.isEmpty())
         return "Turin can't record: " + problem;
     // Then no notification is shown any more, and those still on screen go before the countdown
     // ends. A sender that holds on to the list past its bound leaves them unknown.
     const auto shown = takeShownNotifications();
     if (!shown) {
-        removeMarker();
+        removeRecordingMarker();
         return "Turin is busy showing a notification; try again.";
     }
     // Synthetic recordings (tests) leave the desktop's notifications alone.
@@ -242,7 +241,7 @@ QString Recorder::start(const RecordRequest &next, const QString &path, bool syn
     // The worker may keep frames until it exits, so it is listed too. Nothing shows before it
     // streams, so one that can't be listed ends before anything has.
     if (const qint64 pid = worker.processId(); pid > 0) {
-        if (const QString problem = publishMarker({QCoreApplication::applicationPid(), pid});
+        if (const QString problem = publishRecordingMarker({QCoreApplication::applicationPid(), pid});
             !problem.isEmpty()) {
             error = "Turin can't record: " + problem;
             worker.kill();
@@ -344,21 +343,6 @@ void Recorder::setState(State next) {
     m_state = next;
     emit stateChanged();
 }
-
-// Replaces the marker in one step, so a reader sees the old one or all of the new one. Returns
-// what went wrong, or nothing.
-QString Recorder::publishMarker(const QList<qint64> &pids) {
-    QSaveFile marker(recordingMarkerPath());
-    if (marker.open(QIODevice::WriteOnly)) {
-        for (const qint64 pid : pids)
-            marker.write(QByteArray::number(pid) + '\n');
-        if (marker.commit())
-            return {};
-    }
-    return QString("%1 could not be written (%2).").arg(marker.fileName(), marker.errorString());
-}
-
-void Recorder::removeMarker() { QFile::remove(recordingMarkerPath()); }
 
 void Recorder::lookUpHotkey() {
     auto *hyprctl = new QProcess(this);

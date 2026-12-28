@@ -27,6 +27,7 @@ RecordRequest buildRecordRequest(const MonitorInfo &monitor, const QRectF &area,
   request.monitorLogical = monitor.geometry;
   request.scale = monitor.scale;
   request.transform = monitor.transform;
+  request.display = monitor.displayId;
   const QPoint topLeft(qRound(clamped.left()), qRound(clamped.top()));
   const QPoint bottomRight(qRound(clamped.right()), qRound(clamped.bottom()));
   request.area = QRect(topLeft, QSize(bottomRight.x() - topLeft.x(),

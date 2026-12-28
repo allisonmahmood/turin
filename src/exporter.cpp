@@ -1,6 +1,7 @@
 #include "exporter.h"
 #include "background-blur.h"
-#include "export-gl.h"
+#include "child-process.h"
+#include "export-gpu.h"
 #include "export-stages.h"
 #include "frames.h"
 #include "model.h"
@@ -10,16 +11,10 @@
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QOffscreenSurface>
-#include <QOpenGLContext>
-#include <QOpenGLFramebufferObject>
 #include <QProcess>
 #include <QQmlComponent>
 #include <QQmlEngine>
-#include <QQuickGraphicsDevice>
 #include <QQuickItem>
-#include <QQuickRenderControl>
-#include <QQuickRenderTarget>
 #include <QQuickWindow>
 #include <algorithm>
 #include <cmath>
@@ -113,8 +108,24 @@ std::optional<YuvMatrix> yuvMatrix(const QString &path, QSize size) {
                ? std::optional(YuvMatrix::Bt601)
                : std::nullopt;
 }
+// How FFmpeg makes the MP4's picture. `crf` is x264's scale of quality: lower is better.
+QStringList videoEncoder(int crf) {
+#ifdef Q_OS_MACOS
+    // Apple's encoder, on its own scale of 1 to 100, higher being better. RGB becomes BT.709 and
+    // says so: left out, FFmpeg converts by BT.601 and players here assume the other.
+    const int quality = std::clamp(116 - crf * 5 / 2, 30, 90);
+    return {"-vf", "scale=out_color_matrix=bt709:out_range=tv,format=nv12", "-c:v",
+            "h264_videotoolbox", "-allow_sw", "1", "-profile:v", "high", "-q:v",
+            QString::number(quality), "-colorspace", "bt709", "-color_primaries", "bt709",
+            "-color_trc", "bt709"};
+#else
+    return {"-c:v", "libx264", "-preset", "veryfast", "-crf", QString::number(crf), "-pix_fmt",
+            "yuv420p"};
+#endif
+}
 } // namespace
 int exportRecording(const QString &jobPath) {
+    endWithParent();
     try {
         QFile file(jobPath);
         if (!file.open(QIODevice::ReadOnly))
@@ -140,63 +151,27 @@ int exportRecording(const QString &jobPath) {
         // The sound and the picture have nothing to wait for in each other.
         Ffmpeg mixing;
         const bool sound = !gif && startMix(mixing, dir, edit, runs, audio);
-        QQuickWindow::setGraphicsApi(QSGRendererInterface::OpenGL);
-        QSurfaceFormat fmt;
-        fmt.setDepthBufferSize(24);
-        fmt.setStencilBufferSize(8);
-        QOpenGLContext context;
-        context.setFormat(fmt);
-        if (!context.create())
-            throw std::runtime_error("No OpenGL context");
-        QOffscreenSurface surface;
-        surface.setFormat(context.format());
-        surface.create();
-        if (!context.makeCurrent(&surface))
-            throw std::runtime_error("Offscreen graphics failed");
-        QOpenGLFramebufferObject fbo(QSize(w, h), QOpenGLFramebufferObject::CombinedDepthStencil);
-        QQuickRenderControl control;
-        QQuickWindow window(&control);
-        window.setGraphicsDevice(QQuickGraphicsDevice::fromOpenGLContext(&context));
-        window.setGeometry(0, 0, w, h);
-        if (!control.initialize())
-            throw std::runtime_error("Renderer initialization failed");
+        ExportGpu gpu(QSize(w, h), gif);
         QQmlEngine engine;
         auto frames = new Frames;
         engine.addImageProvider("frames", frames);
-        auto pictures = new PictureProvider;
-        engine.addImageProvider("picture", pictures);
         QQmlComponent component(&engine, QUrl("qrc:/qml/Composition.qml"));
         auto root = qobject_cast<QQuickItem *>(component.create());
         if (!root)
             throw std::runtime_error(component.errorString().toStdString());
-        root->setParentItem(window.contentItem());
+        root->setParentItem(gpu.window().contentItem());
         root->setWidth(w);
         root->setHeight(h);
         root->setProperty("edit", edit.json().toVariantMap());
         double aspect = job["aspect"].toDouble(16. / 9);
         root->setProperty("sourceAspect", aspect);
-        // Top row first, as the encoder takes them.
-        auto target = QQuickRenderTarget::fromOpenGLTexture(fbo.texture(), QSize(w, h));
-        target.setMirrorVertically(true);
-        window.setRenderTarget(target);
-        // Callers update the scene, process events and make the context current first.
-        const auto render = [&] {
-            control.beginFrame();
-            control.polishItems();
-            control.sync();
-            control.render();
-            control.endFrame();
-        };
-        // GLSL 1.30, integers and all, came with OpenGL 3.
-        const bool modern = !context.isOpenGLES() && context.format().majorVersion() >= 3;
-        Readback readback(QSize(w, h), modern && !gif);
         QStringList enc = {"-v",
                            "error",
                            "-y",
                            "-f",
                            "rawvideo",
                            "-pix_fmt",
-                           modern && !gif ? "yuv420p" : "rgba",
+                           gpu.format(),
                            "-video_size",
                            QString("%1x%2").arg(w).arg(h),
                            "-framerate",
@@ -209,17 +184,13 @@ int exportRecording(const QString &jobPath) {
                 << "-map" << "[b]" << "-c:v" << "ffv1" << "-pix_fmt" << "bgr0" << video << "-map"
                 << "[p]" << "-update" << "1" << "-frames:v" << "1" << palette;
         else
-            enc << "-c:v" << "libx264" << "-preset" << "veryfast" << "-crf"
-                << QString::number(job["crf"].toInt(20)) << "-pix_fmt" << "yuv420p"
-                << "-movflags" << "+faststart" << video;
-        FrameSink encoder(enc, readback.frameBytes());
+            enc << videoEncoder(job["crf"].toInt(20)) << "-movflags" << "+faststart" << video;
+        FrameSink encoder(enc, gpu.frameBytes());
         int sw = std::min(3840, job["sourceWidth"].toInt(1920));
         int sh = std::max(2, int(std::round(sw / aspect)));
         const QSize screenSize(sw, sh);
-        const auto matrix = modern ? yuvMatrix(dir + "/screen.mkv", screenSize) : std::nullopt;
-        std::optional<YuvPicture> picture;
-        if (matrix)
-            pictures->picture = &picture.emplace(screenSize, *matrix);
+        const bool yuv = gpu.takesYuv(
+            engine, screenSize, [&] { return yuvMatrix(dir + "/screen.mkv", screenSize); });
         bool hasCamera = edit.camera && QFileInfo::exists(dir + "/camera.mkv");
         BlurAhead cameraBlur(edit.cameraBlur);
         QElapsedTimer timer;
@@ -229,7 +200,7 @@ int exportRecording(const QString &jobPath) {
         // What the last rendered frame showed: a frame that shows the same is not rendered.
         QVariantList rendered;
         const auto collect = [&](bool wait) {
-            while (auto frame = readback.take(wait, [&] { return encoder.buffer(); }))
+            while (auto frame = gpu.take(wait, [&] { return encoder.buffer(); }))
                 frame->isEmpty() ? encoder.repeat() : encoder.write(*std::move(frame));
         };
         // Each cut starts a fresh decoder at the exact source timestamp. Memory
@@ -268,8 +239,8 @@ int exportRecording(const QString &jobPath) {
                     std::move(prepare));
             };
             const auto screen = decode(
-                dir + "/screen.mkv", screenSize, "screenStart", picture.has_value(),
-                picture ? FrameSource::Prepare() : [screenSize](const QByteArray &pixels) {
+                dir + "/screen.mkv", screenSize, "screenStart", yuv,
+                yuv ? FrameSource::Prepare() : [screenSize](const QByteArray &pixels) {
                     return QtFuture::makeReadyValueFuture(rgbaImage(pixels, screenSize));
                 });
             std::unique_ptr<FrameSource> camera;
@@ -285,18 +256,18 @@ int exportRecording(const QString &jobPath) {
                 double x = .5, y = .5, z = edit.zoomAt(sampleTime(index), x, y);
                 const QVariantList view{z, x, y};
                 if (i > 0 && shown.repeated && person.repeated && view == rendered) {
-                    readback.repeat();
+                    gpu.repeat();
                 } else {
                     QElapsedTimer rt;
                     rt.start();
                     rendered = view;
                     if (i == 0 || !shown.repeated) {
-                        if (picture)
-                            picture->upload(shown.pixels);
+                        if (yuv)
+                            gpu.showPicture(shown.pixels);
                         else
                             frames->put(false, shown.image.result());
                         root->setProperty("screenSource", QString("image://%1/screen/%2")
-                                                              .arg(picture ? "picture" : "frames")
+                                                              .arg(yuv ? "picture" : "frames")
                                                               .arg(index));
                     }
                     if (camera && (i == 0 || !person.repeated))
@@ -308,9 +279,7 @@ int exportRecording(const QString &jobPath) {
                         root->setProperty("cameraSource",
                                           QString("image://frames/camera/%1").arg(index));
                     QCoreApplication::processEvents();
-                    context.makeCurrent(&surface);
-                    render();
-                    readback.start(fbo.handle(), fbo.texture());
+                    gpu.render();
                     renderMs += rt.nsecsElapsed() / 1e6;
                 }
                 collect(false);
@@ -321,7 +290,6 @@ int exportRecording(const QString &jobPath) {
         collect(true);
         encoder.finish();
         delete root;
-        control.invalidate();
         if (sound)
             mixing.finish();
         event({{"event", "progress"}, {"value", .9}});

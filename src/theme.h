@@ -4,6 +4,12 @@
 #include <QFont>
 #include <QObject>
 
+// Where the palette that follows the desktop's appearance is: Omarchy's theme, or on macOS the one
+// Turin.app keeps in step with light and dark (macos/ui/theme-bridge.mm).
+QString systemThemeDirectory();
+// Whether that is a dark one, until its file has been read.
+bool systemThemeDark();
+
 // The same palette as the screenshot editor supplies the colours and
 // fonts for Turin's video UI. QML reads it as the `theme` context property; painted
 // chrome items (src/chrome-items.h) read the full ChromeTheme, gradient borders included.
@@ -72,6 +78,8 @@ class Theme : public QObject {
     Q_INVOKABLE QFont mono(int pixelSize, bool bold = false) const;
     // `color` with its alpha scaled by alpha/255, as Omasnap's chromeAlpha.
     Q_INVOKABLE QColor alpha(const QColor &color, int alpha) const;
+    // Key names as this platform writes them: "Ctrl+Z" is ⌘Z on a Mac.
+    Q_INVOKABLE QString keys(const QString &text) const;
   signals:
     void changed();
 

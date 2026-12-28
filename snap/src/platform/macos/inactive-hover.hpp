@@ -8,6 +8,7 @@
 #pragma once
 
 class QWidget;
+class QWindow;
 
 /// Delivers enter, move and leave to the top-level `widget` while Turin is
 /// inactive, and shows the cursor it asks for; while Turin is active, Qt
@@ -15,3 +16,6 @@ class QWidget;
 /// Qt may have made a new one, such as on every show. Does nothing off Cocoa
 /// or before Qt has made the view. GUI thread.
 void hoverWhileInactive(QWidget &widget);
+/// The same for a window that is no widget's, such as the video process's
+/// Qt Quick ones. Once it has been shown.
+void hoverWhileInactive(QWindow &window);

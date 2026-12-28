@@ -36,18 +36,18 @@ Qt::MouseButtons pressedButtons() {
   return buttons;
 }
 
-/// The widget's Cocoa view, once Qt has made it; nil before, or off Cocoa.
-NSView *nativeView(const QWidget &widget) {
-  if (QGuiApplication::platformName() != QLatin1StringView("cocoa") || !widget.internalWinId())
+/// The window's Cocoa view, once Qt has made it; nil before, or off Cocoa.
+NSView *nativeView(const QWindow &window) {
+  if (QGuiApplication::platformName() != QLatin1StringView("cocoa") || !window.handle())
     return nil;
-  return (__bridge NSView *)reinterpret_cast<void *>(widget.internalWinId());
+  return (__bridge NSView *)reinterpret_cast<void *>(window.winId());
 }
 
-/// The pointer rests on the widget's view: a click there would hit the
+/// The pointer rests on the window's view: a click there would hit the
 /// view, not a window above it or its window's title bar, which the view's
 /// tracking area does not cover.
-bool pointerOn(const QWidget &widget) {
-  NSView *view = nativeView(widget);
+bool pointerOn(const QWindow &shown) {
+  NSView *view = nativeView(shown);
   NSWindow *window = view.window;
   if (!window.visible)
     return false;
@@ -58,8 +58,8 @@ bool pointerOn(const QWidget &widget) {
               inRect:view.bounds];
 }
 
-/// Filters the widget's window, ahead of Qt's dispatch to the widget, so
-/// the widget hears one enter per leave. An enter while the widget is under
+/// Filters the window, ahead of Qt's dispatch to its widget or items, so
+/// they hear one enter per leave. An enter while the window is under
 /// the mouse is a duplicate, and so is a leave while it is not. A leave
 /// while the pointer still rests on the view comes from Turin resigning,
 /// not the pointer: it would drop the hover under the pointer, so it is
@@ -67,24 +67,36 @@ bool pointerOn(const QWidget &widget) {
 /// time Qt delivers it.
 class HoverGate final : public QObject {
 public:
-  /// Owned by `window`, which the widget owns.
-  HoverGate(QWidget &widget, QWindow &window) : QObject(&window), widget_(widget) {}
+  /// Owned by `window`, which `widget` owns when there is one.
+  HoverGate(QWindow &window, QWidget *widget)
+      : QObject(&window), window_(window), widget_(widget) {}
+
+  /// WA_UnderMouse follows the enters and leaves a widget itself has had;
+  /// without one, this gate does.
+  [[nodiscard]] bool inside() const { return widget_ ? widget_->underMouse() : inside_; }
 
 protected:
   bool eventFilter(QObject *, QEvent *event) override {
-    // WA_UnderMouse follows the enters and leaves the widget itself has had.
     switch (event->type()) {
     case QEvent::Enter:
-      return widget_.underMouse();
+      if (inside())
+        return true;
+      inside_ = true;
+      return false;
     case QEvent::Leave:
-      return !widget_.underMouse() || pointerOn(widget_);
+      if (!inside() || pointerOn(window_))
+        return true;
+      inside_ = false;
+      return false;
     default:
       return false;
     }
   }
 
 private:
-  QWidget &widget_;
+  QWindow &window_;
+  QPointer<QWidget> widget_;
+  bool inside_ = false;
 };
 
 } // namespace
@@ -92,19 +104,21 @@ private:
 /// The tracking area's owner for one view. Quiet while Turin is active, when
 /// Qt's own tracking area delivers the same events.
 @interface TurinInactiveHover : NSObject
-- (instancetype)initWithWidget:(QWidget *)widget view:(NSView *)view;
+- (instancetype)initWithGate:(HoverGate *)gate window:(QWindow *)window view:(NSView *)view;
 @end
 
 @implementation TurinInactiveHover {
-  QPointer<QWidget> _widget;
+  QPointer<QWindow> _window;
+  QPointer<HoverGate> _gate;
   __weak NSView *_view;
   /// This has set the cursor since the pointer last left.
   BOOL _shown;
 }
 
-- (instancetype)initWithWidget:(QWidget *)widget view:(NSView *)view {
+- (instancetype)initWithGate:(HoverGate *)gate window:(QWindow *)window view:(NSView *)view {
   if ((self = [super init])) {
-    _widget = widget;
+    _gate = gate;
+    _window = window;
     _view = view;
   }
   return self;
@@ -121,7 +135,7 @@ private:
   if (NSApp.isActive)
     return;
   // A window that maps under the pointer is never entered, only moved over.
-  if (_widget && !_widget->underMouse())
+  if (_gate && !_gate->inside())
     [self send:QEvent::Enter event:event];
   [self send:QEvent::MouseMove event:event];
   // After the move, which is what picks the cursor.
@@ -144,22 +158,21 @@ private:
 /// active app may have changed since.
 - (void)showCursor {
   NSView *view = _view;
-  if (!_widget || !_widget->isVisible() || ![view respondsToSelector:@selector(cursor)])
+  if (!_window || !_window->isVisible() || ![view respondsToSelector:@selector(cursor)])
     return;
   NSCursor *cursor = ((id<TurinQtViewCursor>)view).cursor;
   [(cursor ? cursor : NSCursor.arrowCursor) set];
   _shown = YES;
 }
 
-/// Sends hover to the widget's window, where Qt's own tracking area sends
-/// it: the window's gate drops a duplicate enter or leave, and the window
-/// hands the widget a spontaneous move, which is what starts Qt's tooltip
+/// Sends hover to the window, where Qt's own tracking area sends it: the
+/// window's gate drops a duplicate enter or leave, and the window hands its
+/// widget a spontaneous move, which is what starts Qt's tooltip
 /// timer.
 - (void)send:(QEvent::Type)type event:(NSEvent *)event {
-  QWidget *widget = _widget.data();
   NSView *view = _view;
-  QWindow *window = widget ? widget->windowHandle() : nullptr;
-  if (!window || !view.window || !widget->isVisible() || NSIsEmptyRect(view.bounds))
+  QWindow *window = _window.data();
+  if (!window || !view.window || !window->isVisible() || NSIsEmptyRect(view.bounds))
     return;
   if (type == QEvent::Leave) {
     QEvent leave(QEvent::Leave);
@@ -187,8 +200,9 @@ private:
 }
 @end
 
-void hoverWhileInactive(QWidget &widget) {
-  NSView *view = nativeView(widget);
+namespace {
+void hover(QWindow &window, QWidget *widget) {
+  NSView *view = nativeView(window);
   if (!view)
     return;
   // Once per view, which Qt replaces when it recreates the native window. A
@@ -196,17 +210,25 @@ void hoverWhileInactive(QWidget &widget) {
   static const void *const hoverKey = &hoverKey;
   if (objc_getAssociatedObject(view, hoverKey))
     return;
-  if (QWindow *window = widget.windowHandle())
-    window->installEventFilter(new HoverGate(widget, *window));
+  auto *gate = new HoverGate(window, widget);
+  window.installEventFilter(gate);
   // The area holds its owner weakly; the view keeps the owner alive, and
   // both go with the view. NSTrackingCursorUpdate is not offered with
   // NSTrackingActiveAlways (NSTrackingArea.h), so moves set the cursor.
-  TurinInactiveHover *hover = [[TurinInactiveHover alloc] initWithWidget:&widget view:view];
-  objc_setAssociatedObject(view, hoverKey, hover, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  TurinInactiveHover *owner = [[TurinInactiveHover alloc] initWithGate:gate window:&window view:view];
+  objc_setAssociatedObject(view, hoverKey, owner, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   [view addTrackingArea:[[NSTrackingArea alloc]
                             initWithRect:NSZeroRect
                                  options:NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved |
                                          NSTrackingActiveAlways | NSTrackingInVisibleRect
-                                   owner:hover
+                                   owner:owner
                                 userInfo:nil]];
 }
+} // namespace
+
+void hoverWhileInactive(QWidget &widget) {
+  if (QWindow *window = widget.internalWinId() ? widget.windowHandle() : nullptr)
+    hover(*window, &widget);
+}
+
+void hoverWhileInactive(QWindow &window) { hover(window, nullptr); }

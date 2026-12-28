@@ -45,6 +45,12 @@ struct WindowTarget {
   QString title;
   /** Hyprland window class (e.g. `firefox`, `org.gnome.Nautilus`). */
   QString appClass;
+  /** macOS, unless the user prefers what the screen shows: picking this window
+   *  takes all of it, whatever covers it, and records it wherever it goes. */
+  bool whole = false;
+  /** Of a `whole` one: others cover part of it on the captured screen, so its
+   *  pixels there are not all its own (captureWindowPixels()). */
+  bool covered = false;
 };
 
 struct CaptureData {
@@ -188,6 +194,12 @@ enum class AnnotationLayer { Redaction, Default };
                                         CaptureData &capture,
                                         bool includeWindows, QString &error,
                                         const std::function<void()> &beforeFrame = {});
+/** `window`'s own pixels as `monitor` would show them with nothing in front:
+ *  the size of its rect there in native pixels, transparent where it is.
+ *  Only for a `covered` one. Takes a few dozen milliseconds: any thread. */
+[[nodiscard]] bool captureWindowPixels(const MonitorInfo &monitor,
+                                       const WindowTarget &window,
+                                       QImage &image, QString &error);
 /** What a capture made on another thread came to. */
 struct ScreenCapture {
   bool ok = false;

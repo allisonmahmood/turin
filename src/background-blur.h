@@ -5,8 +5,8 @@
 #include <future>
 #include <memory>
 #include <vector>
-// Blurs what is behind the person in a camera frame, as video calls do. A small model
-// (models/person.onnx) finds the person, and everything else is blurred. The editor's
+// Blurs what is behind the person in a camera frame, as video calls do. A small model finds the
+// person (models/person.onnx, or on macOS Apple's own), and everything else is blurred. The editor's
 // preview and the exporter both run frames through it, so what you see is what exports.
 class BackgroundBlur {
   public:
@@ -29,11 +29,16 @@ class BackgroundBlur {
     // How much of each pixel is a person, for the model's square; for the frame alone, then
     // steadied by the one before it (empty for none).
     using Person = std::vector<float>;
+    // The model takes and gives a square of this side, whatever the frame's shape.
+    static constexpr int side = 256;
+    // What finds the person: person-model.cpp, macos/person-model.mm. Any number of threads may
+    // find with one at once. Both throw std::runtime_error.
     struct Model;
+    static std::shared_ptr<Model> loadModel();
     static Person find(Model &model, const QImage &frame);
     static void steady(Person &person, const Person &before);
     static QImage maskOf(const Person &person);
-    std::unique_ptr<Model> model; // loaded by the first frame that needs it
+    std::shared_ptr<Model> model; // loaded by the first frame that needs it
     Person previous;              // the last frame's, before its edge is drawn
     QImage lastFrame, lastMask;   // the last frame and the mask it was given
 };
@@ -52,7 +57,7 @@ class BlurAhead {
 
   private:
     const double amount;
-    std::unique_ptr<BackgroundBlur::Model> model;
+    std::shared_ptr<BackgroundBlur::Model> model;
     std::shared_future<BackgroundBlur::Person> before;
     QThreadPool pool;
 };

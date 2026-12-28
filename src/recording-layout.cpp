@@ -28,7 +28,7 @@ QRect encodedArea(const RecordRequest &request) {
 }
 
 RecordingLayout layoutRecording(const RecordRequest &request, const QList<Monitor> &monitors,
-                                QSize hudSize, QSize countdownSize) {
+                                QSize hudSize, QSize countdownSize, bool mayCover) {
     RecordingLayout layout;
     layout.encoded = encodedArea(request);
     const QRect monitor = request.monitorLogical;
@@ -53,7 +53,7 @@ RecordingLayout layoutRecording(const RecordRequest &request, const QList<Monito
                                QRect(g.left() - w, g.bottom() + 1, g.width() + 2 * w, w),
                                QRect(g.left() - w, g.top(), w, g.height()),
                                QRect(g.right() + 1, g.top(), w, g.height())})
-        if (const QRect visible = strip.intersected(monitor); !visible.isEmpty())
+        if (const QRect visible = strip.intersected(monitor); !visible.isEmpty() && !request.window)
             layout.outline << visible;
 
     // Below, above, right of or left of the area, clear of the outline; the first that fits.
@@ -78,6 +78,12 @@ RecordingLayout layoutRecording(const RecordRequest &request, const QList<Monito
             layout.hudMonitor = request.monitor;
             return layout;
         }
+    }
+    if (mayCover) {
+        const QRect bottom(QPoint(centreX, area.bottom() + 1 - hudInset - hudSize.height()), hudSize);
+        layout.hud = clampInside(bottom, monitor);
+        layout.hudMonitor = request.monitor;
+        return layout;
     }
     for (const Monitor &other : monitors)
         if (other.name != request.monitor && other.logical.width() >= hudSize.width() &&

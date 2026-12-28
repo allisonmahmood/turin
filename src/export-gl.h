@@ -1,4 +1,5 @@
 #pragma once
+#include "export-gpu.h"
 #include <QByteArray>
 #include <QOpenGLExtraFunctions>
 #include <QOpenGLShaderProgram>
@@ -13,9 +14,6 @@
 // into colours for the scene, and the finished picture into what the encoder takes. Video is
 // YUV on both ends, a third of the bytes; converting it here instead of in FFmpeg is most of
 // what an export used to wait for. Each class needs that context current, always.
-
-// How YUV and RGB relate: what FFmpeg assumes of a video that doesn't say, or BT.709.
-enum class YuvMatrix { Bt601, Bt709 };
 
 // Draws one triangle over a framebuffer with a fragment shader of its own, leaving the state
 // Qt Quick expects.
@@ -71,6 +69,7 @@ class Readback {
     Readback(QSize size, bool yuv);
     ~Readback();
     qsizetype frameBytes() const { return bytes; }
+    bool yuv() const { return pack.has_value(); }
     // Asks for what `framebuffer`, showing `texture`, holds.
     void start(GLuint framebuffer, GLuint texture);
     // The last frame again, in its turn.

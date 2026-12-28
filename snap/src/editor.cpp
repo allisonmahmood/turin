@@ -940,6 +940,7 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
             liveMonitor_ = capture_.monitor;
             pristineSource_ = capture_.source;
             pristineLogicalSize_ = capture_.previewSize;
+            raised_.clear();
             cuts_.clear();
             redactionBaseStale_ = true;
             switch (pendingMode_) {
@@ -976,6 +977,20 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
             update();
             emit captureReady(true, {});
           });
+
+  connect(&raiseWatcher_, &QFutureWatcher<RaisedWindow>::finished, this, [this] {
+    const RaisedWindow raised = raiseWatcher_.result();
+    raising_ = false;
+    // The picker may have gone to another monitor, with windows of its own.
+    if (raised.index < capture_.windows.size() &&
+        capture_.windows.at(raised.index).stableId == raised.stableId)
+      raised_.insert(raised.index, raised.image);
+    const int picked = std::exchange(pickAfterRaise_, -1);
+    if (picked >= 0 && isVisible() && phase_ == Phase::Select && !dragging_)
+      chooseWindow(picked);
+    // The one now pointed at asks for itself as it is painted.
+    update();
+  });
 
   // Hyprland sends a remade surface its enter at once. Should it never come,
   // clicks and following must not stay held. And while the overlay is up
@@ -1151,6 +1166,8 @@ CaptureEditor::~CaptureEditor() {
   disconnect(&pinWatcher_, nullptr, this, nullptr);
   disconnect(&followWatcher_, nullptr, this, nullptr);
   disconnect(&pointerWatcher_, nullptr, this, nullptr);
+  disconnect(&raiseWatcher_, nullptr, this, nullptr);
+  raiseWatcher_.waitForFinished();
   finishWatcher_.waitForFinished();
   followWatcher_.waitForFinished();
   pointerWatcher_.waitForFinished();
@@ -3807,6 +3824,8 @@ bool CaptureEditor::moveToCapture(CaptureData capture) {
   cursor_ += offset;
   liveMonitor_ = capture_.monitor;
   pristineSource_ = capture_.source;
+  raised_.clear();
+  pickAfterRaise_ = -1;
   pristineLogicalSize_ = capture_.previewSize;
   cuts_.clear();
   redactionBaseStale_ = true;
@@ -3982,6 +4001,7 @@ void CaptureEditor::dismiss() {
 bool CaptureEditor::workersIdle() const {
   return !finishWatcher_.isRunning() && !followWatcher_.isRunning() &&
          !pointerWatcher_.isRunning() && !pinWatcher_.isRunning() &&
+         !raiseWatcher_.isRunning() &&
          dismissFuture_.isFinished() && recordHandoffFuture_.isFinished() &&
          lookSaves_.isFinished() && saveAsFuture_.isFinished() &&
          !snapshotWatcher_.isRunning();
@@ -4043,10 +4063,44 @@ void CaptureEditor::dismissEditor(bool remember) {
   watcher->setFuture(dismissFuture_);
 }
 
+bool CaptureEditor::awaitsRaised(int index) const {
+  return index >= 0 && index < capture_.windows.size() &&
+         capture_.windows.at(index).covered && !raised_.contains(index);
+}
+
+void CaptureEditor::raiseWindow(int index) {
+  if (!awaitsRaised(index) || std::exchange(raising_, true))
+    return;
+  raiseWatcher_.setFuture(QtConcurrent::run(
+      [index, monitor = capture_.monitor, window = capture_.windows.at(index),
+       pixels = windowPixels_] {
+        RaisedWindow raised{.index = index, .stableId = window.stableId, .image = {}};
+        if (QString error; !pixels(monitor, window, raised.image, error)) {
+          qWarning().noquote() << "Could not capture a covered window:" << error;
+          raised.image = {};
+        }
+        return raised;
+      }));
+}
+
 void CaptureEditor::chooseWindow(int index) {
   if (index < 0 || index >= capture_.windows.size())
     return;
+  // A recording takes the window itself later; a screenshot needs it now.
+  if (!recordMode_ && awaitsRaised(index)) {
+    pickAfterRaise_ = index;
+    raiseWindow(index);
+    return;
+  }
+  chosenWindow_ = index;
   selection_ = QRectF(capture_.windows.at(index).rect);
+  if (const QImage raised = raised_.value(index); !recordMode_ && !raised.isNull()) {
+    // In front of what covered it, as if the user had clicked it first.
+    QPainter painter(&capture_.source);
+    painter.drawImage(sourceRect(selection_), raised);
+    painter.end();
+    pristineSource_ = capture_.source;
+  }
   redactionBaseStale_ = true;
   smartMode_ = false;
   windowMode_ = false;
@@ -6173,6 +6227,7 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
   if ((phase_ == Phase::Select || phase_ == Phase::Record) &&
       (queuedOffset_ || !onThisMonitor(event->position())))
     return;
+  pickAfterRaise_ = -1;
   cursor_ = event->position();
   endNudgeRun();
   if (phase_ == Phase::Edit && scrollPillRect().contains(cursor_)) {
@@ -7833,6 +7888,15 @@ void CaptureEditor::paintSelect(QPainter &painter) {
     painter.save();
     painter.setClipRect(destHole, Qt::IntersectClip);
     painter.drawImage(destHole, capture_.source, sourceRect(previewHole));
+    // A window others cover, as it will be taken: in front of them.
+    const int shown = targetWindow ? hoveredWindow_
+                      : phase_ == Phase::Record && editedMode_ == CaptureMode::Window
+                          ? chosenWindow_
+                          : -1;
+    if (const QImage raised = raised_.value(shown); !raised.isNull())
+      painter.drawImage(destHole, raised);
+    else if (awaitsRaised(shown))
+      QMetaObject::invokeMethod(this, [this, shown] { raiseWindow(shown); }, Qt::QueuedConnection);
     painter.restore();
   }
 

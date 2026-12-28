@@ -152,7 +152,7 @@ Popover {
         ChromeChip {
             icon: "folder"
             text: "Show in folder"
-            onClicked: backend.revealExport()
+            onClicked: stage.reveal(backend.lastExport)
         }
 
     }

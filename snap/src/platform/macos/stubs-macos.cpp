@@ -1,10 +1,7 @@
 /** @fileoverview What shared code links against that macOS does not offer:
- *  scroll capture's live output and wheel injection (kPlatformScrollCapture),
- *  and recording (kPlatformRecord). The traits keep shared code from asking;
- *  these answer if it does. */
+ *  scroll capture's live output and wheel injection (kPlatformScrollCapture).
+ *  The trait keeps shared code from asking; these answer if it does. */
 #include "capture.hpp"
-#include "record-picker.hpp"
-#include "recording-state.hpp"
 #include "scroll-inject.hpp"
 
 namespace {
@@ -40,20 +37,4 @@ bool spawnScrollInjector(std::shared_ptr<std::atomic<bool>>,
                          stitch::Axis, const QString &, QString &error) {
   error = kNoScrollCapture;
   return false;
-}
-
-RecordDevices listRecordDevices() { return {}; }
-
-bool recordingInProgress() { return false; }
-
-RecordingWatcher::RecordingWatcher(QObject *parent) : QObject(parent) {}
-
-RecordingWatcher::~RecordingWatcher() = default;
-
-RecordingConcealment::RecordingConcealment(const RecordingWatcher &,
-                                           QWidget *self)
-    : self_(self) {}
-
-bool RecordingConcealment::eventFilter(QObject *watched, QEvent *event) {
-  return QObject::eventFilter(watched, event);
 }

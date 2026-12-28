@@ -25,6 +25,7 @@ Match the change to its row and run the proof before calling it done. CI runs th
 | `packaging/`, `CMakeLists.txt`, a new dependency | CI's fresh-container install. A dependency missing from `PKGBUILD.in` only shows there. |
 | `snap/`, the picker, the screenshot editor | `build/snap/omasnap-smoke`. Desktop if the picker's pointer, monitor or layer-surface handling changed: `tests/picker-nested.sh` runs it on two monitors in the nested Hyprland. The picker on a real session is checked by hand. |
 | `qml/`, the video editor | Tests: the preview is compared with the export. |
+| `src/macos/`, or anything in `src/` and `qml/` a Mac runs too | On a Mac: `scripts/macos/build.sh` and the [shared suite](#the-shared-suite-on-a-mac). Capture itself needs `tests/mac-live.sh`, which the macOS workflow runs. |
 | `macos/`, `snap/src/platform/macos/` | On a Mac: `scripts/macos/build.sh`, which runs `turin-mac-tests` offscreen and out of `~/Library`. Shared `snap/` changes need this too. Live proof if the menu bar, the overlay or capture changed; see [On a Mac](#on-a-mac). |
 | `scripts/macos/`, what `Turin.app` links or bundles | On a Mac: `scripts/macos/package.sh`, which fails unless `verify-bundle.sh` passes on the bundle it makes. The macOS workflow runs it too. |
 | A release | `./scripts/verify-release.sh --publish VERSION`, see [Releasing](releasing.md). Never publish a draft that hasn't passed it. |
@@ -46,7 +47,7 @@ Match the change to its row and run the proof before calling it done. CI runs th
 
 ## On a Mac
 
-`Turin.app` is the screenshot side alone, for Apple silicon on macOS 15 or later. It builds against official Qt for macOS (aqtinstall), never Homebrew's: Homebrew Qt links Homebrew's ICU and glib, which no other Mac has, and `build.sh` refuses it.
+`Turin.app` is for Apple silicon on macOS 15 or later. It builds against official Qt for macOS (aqtinstall), never Homebrew's: Homebrew Qt links Homebrew's ICU and glib, which no other Mac has, and `build.sh` refuses it.
 
 From a checkout on Apple silicon, install the Xcode command line tools, CMake, Ninja and the official Qt macOS kit. The [macOS workflow](../.github/workflows/macos.yml) pins the Qt version and shows how to install the kit with `aqtinstall`. If it lives outside the default search paths, point `OMACAP_QT_DIR` at the kit’s `macos` directory.
 
@@ -60,8 +61,8 @@ Open the matching disk image in `dist/` for the live checks below. For an edit t
 | Run | Proves |
 | --- | --- |
 | `scripts/macos/build.sh` | `Turin.app` and `turin-mac-tests` build into `build-macos/` for arm64 and macOS 15, and the tests pass (`ctest` fails if it finds none). Qt comes from `$OMACAP_QT_DIR`, `$CMAKE_PREFIX_PATH`, or the newest `~/omacap-deps/Qt/*/macos`. |
-| `scripts/macos/package.sh` | The same, then `dist/Turin.app`: Qt deployed, unused plugins (TLS, network information, SQL) removed, the Cocoa platform plugin present, thinned to arm64, signed inside-out, passed through `verify-bundle.sh`. Then the disk image, made in scratch space and mounted to check its copy keeps the signature; only then does it move to `dist/Turin-VERSION-arm64.dmg` with its `.sha256`. Prints both sizes and the image's SHA-256. `--no-build` packages the existing build. |
-| `scripts/macos/verify-bundle.sh APP` | The five checks below, on any `Turin.app`. Exits 1 if one fails. |
+| `scripts/macos/package.sh` | The same, then `dist/Turin.app`: Qt deployed, unused plugins (TLS, network information, SQL) removed, the Cocoa platform plugin present, thinned to arm64, signed inside-out, passed through `verify-bundle.sh`. It carries `turin-video` and the FFmpeg that `ffmpeg.sh` builds once into `build-macos/ffmpeg`. Then the disk image, made in scratch space and mounted to check its copy keeps the signature; only then does it move to `dist/Turin-VERSION-arm64.dmg` with its `.sha256`. Prints both sizes and the image's SHA-256. `--no-build` packages the existing build. |
+| `scripts/macos/verify-bundle.sh APP` | The six checks below, on any `Turin.app`. Exits 1 if one fails. |
 
 `verify-bundle.sh` checks that:
 
@@ -70,6 +71,15 @@ Open the matching disk image in `dist/` for the live checks below. For an edit t
 3. `codesign --verify --deep --strict` passes.
 4. `--self-check` renders a styled screenshot offscreen through the bundle's Qt and fonts and checks the PNG it writes, in a clean environment and private state directories, while `DYLD_PRINT_LIBRARIES` shows nothing loaded from outside the bundle, `/System` and `/usr/lib`, each path judged as check 1 judges one (`/System/Volumes`, the data volume, is outside). The bundled offscreen plugin must be in that list: a hardened runtime silences dyld's printing, and an empty list proves nothing.
 5. `Info.plist` names `dev.omacap.OmaCap`, with `LSUIElement`, an `LSMinimumSystemVersion` of 15.0 or earlier and a bundled `Turin.icns` icon.
+6. `Turin --export` renders a second of video with a blurred camera to MP4 and GIF, using the bundled FFmpeg on a `PATH` with only the system's programs, and loads nothing from outside.
+
+#### The shared suite on a Mac
+
+`build-macos/turin-tests` is the suite `scripts/test.sh` runs on Omarchy: editing, exports, the recorder's states and the commands, with synthetic sources behind the Mac's own movie writer. `tests/mac-suite.sh` runs it in groups, away from your files. Two of its checks compare rendered effects and open windows for that. `turin-movie-tests` checks the movie writer alone against FFmpeg: a late picture, a still screen, a microphone that drifts and drops out, and a crash.
+
+#### Recording for real
+
+`tests/mac-live.sh` installs the packaged app on a disposable GitHub-hosted Mac, grants the app alone its permissions, starts it as Finder does and records through its command line. A window flashes and beeps at once, and the movies are judged by what they hold: the exact size, sound in step with the picture, no pixel of Turin's, and a window that stays itself while it is covered, moved, resized and closed. It refuses to run anywhere else. It has no camera, a virtual microphone and no picker.
 
 The macOS workflow (`.github/workflows/macos.yml`, not required) runs `package.sh` on a `macos-15` runner for pull requests that touch `macos/`, `packaging/turin.svg`, `snap/`, the IPC headers `snap/` shares with Linux (`src/record-request.*`, `src/video-ipc.h`), `scripts/macos/` or CMake, and uploads the image. It signs ad hoc. The first build fetches the pinned Sparkle framework. Only a packaged release with an embedded update key checks for updates. The bundle check also requires the Sparkle helpers and validates update settings when a key is supplied.
 
@@ -87,6 +97,10 @@ The bundle checks run offscreen. The hosted upgrade test uses a real editor wind
 2. Grants Screen Recording in System Settings, Privacy & Security, then quits and reopens Turin.
 3. Presses the capture shortcut (`⌥⇧4` by default), presses Esc to dismiss the picker, then starts another capture from the menu bar.
 4. Captures a region, opens its preview, adds an annotation, copies and saves it, then opens the saved file.
+5. Points at a window that another covers, checks that it comes to the front in the picker, and captures it.
+6. Presses the recording shortcut (`⌥⇧5` by default), picks a window, chooses a real microphone, a camera and app audio, and allows both when asked. Claps at the start and at the end, moves the window behind another, and stops with the shortcut.
+7. Edits the recording: a cut, a zoom, the camera moved and its background blurred. Exports it, and checks both claps in the MP4.
+8. Records the whole screen and stops from the menu bar. Checks that neither the timer nor the countdown is in it.
 
 ### Open at Login
 

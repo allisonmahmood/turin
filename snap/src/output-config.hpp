@@ -44,6 +44,12 @@ struct OutputConfig {
  *  solid backdrop instead of the overlay's see-through dim. */
 [[nodiscard]] bool loadEditorWindowBackdropOpaque(const QString &filePath);
 
+/** True unless [capture] whole-windows = false: a window clicked in the picker
+ *  is captured, or recorded, whole even where others cover it, rather than as
+ *  it shows on the screen. macOS only: Hyprland tiles its windows. */
+[[nodiscard]] bool loadWholeWindows(const QString &filePath);
+void saveWholeWindows(const QString &filePath, bool whole);
+
 /** `omacap/omacap.conf` under platformConfigRoot(): ~/.config on Linux,
  *  ~/Library/Application Support on macOS. */
 [[nodiscard]] QString defaultConfigPath();

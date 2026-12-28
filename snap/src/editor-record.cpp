@@ -153,7 +153,15 @@ QRectF CaptureEditor::recordArea() const {
 }
 
 RecordRequest CaptureEditor::recordRequest() const {
-  return buildRecordRequest(liveMonitor_, recordArea(), recordChoices_);
+  RecordRequest request = buildRecordRequest(liveMonitor_, recordArea(), recordChoices_);
+  if (recordsWindow())
+    request.window = capture_.windows.at(chosenWindow_).stableId.toUInt();
+  return request;
+}
+
+bool CaptureEditor::recordsWindow() const {
+  return editedMode_ == CaptureMode::Window && chosenWindow_ >= 0 &&
+         chosenWindow_ < capture_.windows.size() && capture_.windows.at(chosenWindow_).whole;
 }
 
 QVector<CaptureEditor::RecordBarItem> CaptureEditor::recordBarItems() const {
@@ -178,8 +186,10 @@ QVector<CaptureEditor::RecordBarItem> CaptureEditor::recordBarItems() const {
   add(QStringLiteral("mic"), mic, chip(mic), !recordChoices_.mic.isEmpty());
   add(QStringLiteral("camera"), camera, chip(camera),
       !recordChoices_.camera.isEmpty());
-  add(QStringLiteral("desktop"), QStringLiteral("Desktop audio"),
-      chip(QStringLiteral("Desktop audio")), recordChoices_.desktopAudio);
+  // A window recorded by itself comes with what its app plays, and no more.
+  const QString desktop =
+      recordsWindow() ? QStringLiteral("App audio") : QStringLiteral("Desktop audio");
+  add(QStringLiteral("desktop"), desktop, chip(desktop), recordChoices_.desktopAudio);
   add(QStringLiteral("record"), QStringLiteral("Record"),
       metrics.horizontalAdvance(QStringLiteral("Record")) + 44.0, true);
   add(QStringLiteral("close"), {}, kItemHeight, false);
@@ -371,6 +381,10 @@ bool CaptureEditor::recordKey(QKeyEvent *event) {
     // Screenshot this area instead.
     recordMode_ = false;
     phase_ = Phase::Select;
+    if (recordsWindow()) {
+      chooseWindow(chosenWindow_);
+      return true;
+    }
     enterSelectedCapture(QStringLiteral("Area selected · Select moves layers · "
                                         "wheel zooms · outer handles crop"));
     update();

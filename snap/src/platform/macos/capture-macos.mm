@@ -12,6 +12,7 @@
  *  GUI thread alone (rememberScreenNames()), and a capture waits on nothing
  *  but its own ScreenCaptureKit requests. */
 #include "capture.hpp"
+#include "output-config.hpp"
 #include "platform.hpp"
 #include "screen-permission.hpp"
 #include "startup-timing.hpp"
@@ -224,16 +225,26 @@ QVector<WindowTarget> windowTargets(NSArray<NSDictionary *> *windows,
   QHash<pid_t, QString> bundles;
   const pid_t turin = getpid();
   const QRect bounds(QPoint(), monitor.geometry.size());
+  const bool whole = loadWholeWindows(defaultConfigPath());
+  // Where the windows gone through so far, which are in front, are.
+  std::vector<CGRect> inFront;
   for (NSDictionary *window in windows) {
     const pid_t owner = [window[(__bridge id)kCGWindowOwnerPID] intValue];
-    // Apps' windows sit on layer 0; menus, the Dock and panels float above.
-    if (owner == turin || [window[(__bridge id)kCGWindowLayer] intValue] != 0 ||
+    // Apps' windows sit on layer 0, and their panels a little above. From the
+    // Dock up are the system's, some of them clear and as large as the screen.
+    const int layer = [window[(__bridge id)kCGWindowLayer] intValue];
+    if (owner == turin || layer < 0 || layer >= CGWindowLevelForKey(kCGDockWindowLevelKey) ||
         [window[(__bridge id)kCGWindowAlpha] doubleValue] <= 0)
       continue;
     CGRect frame;
     if (!CGRectMakeWithDictionaryRepresentation(
             (__bridge CFDictionaryRef)window[(__bridge id)kCGWindowBounds], &frame) ||
         frame.size.width < kMinimumWindowExtent || frame.size.height < kMinimumWindowExtent)
+      continue;
+    const bool covered = std::ranges::any_of(
+        inFront, [&frame](const CGRect &other) { return CGRectIntersectsRect(frame, other); });
+    inFront.push_back(frame);
+    if (layer != 0)
       continue;
     const QRect rect =
         QRectF::fromCGRect(frame).translated(-monitor.geometry.topLeft()).toAlignedRect() &
@@ -255,7 +266,7 @@ QVector<WindowTarget> windowTargets(NSArray<NSDictionary *> *windows,
               : !appClass.isEmpty() ? appClass
                                     : QStringLiteral("window");
     targets.push_back({rect, QString::number([window[(__bridge id)kCGWindowNumber] unsignedIntValue]),
-                       std::move(title), appClass});
+                       std::move(title), appClass, whole, whole && covered});
   }
   std::ranges::reverse(targets);
   return targets;
@@ -421,15 +432,8 @@ struct ScreenshotAnswer {
   dispatch_semaphore_t done = dispatch_semaphore_create(0);
 };
 
-/// Starts capturing `display` at `pixels`, leaving out `turin`'s windows
-/// when it is set.
-std::shared_ptr<ScreenshotAnswer> startScreenshot(SCDisplay *display,
-                                                  SCRunningApplication *turin,
-                                                  QSize pixels) {
-  SCContentFilter *filter =
-      [[SCContentFilter alloc] initWithDisplay:display
-                         excludingApplications:turin ? @[ turin ] : @[]
-                              exceptingWindows:@[]];
+/// Starts capturing what `filter` lets through at `pixels`.
+std::shared_ptr<ScreenshotAnswer> startScreenshot(SCContentFilter *filter, QSize pixels) {
   SCStreamConfiguration *configuration = [[SCStreamConfiguration alloc] init];
   configuration.width = static_cast<size_t>(pixels.width());
   configuration.height = static_cast<size_t>(pixels.height());
@@ -440,6 +444,9 @@ std::shared_ptr<ScreenshotAnswer> startScreenshot(SCDisplay *display,
   // downstream and come out oversaturated.
   configuration.colorSpaceName = kCGColorSpaceSRGB;
   configuration.showsCursor = NO;
+  // Of a window alone: no room for its shadow, but its sheets are part of it.
+  configuration.ignoreShadowsSingleWindow = YES;
+  configuration.includeChildWindows = YES;
 
   auto answer = std::make_shared<ScreenshotAnswer>();
   [SCScreenshotManager captureImageWithFilter:filter
@@ -535,8 +542,12 @@ Attempt captureOnce(const MonitorInfo &monitor, CaptureData &capture, bool inclu
                            "its own windows would show; try capturing again.");
     return Attempt::Failed;
   }
-  const std::shared_ptr<ScreenshotAnswer> screenshot =
-      startScreenshot(target, turin, monitor.pixelSize);
+  const std::shared_ptr<ScreenshotAnswer> screenshot = startScreenshot(
+      // Turin's own windows are left out.
+      [[SCContentFilter alloc] initWithDisplay:target
+                         excludingApplications:turin ? @[ turin ] : @[]
+                              exceptingWindows:@[]],
+      monitor.pixelSize);
 
   // While ScreenCaptureKit works.
   if (includeWindows) {
@@ -625,6 +636,45 @@ bool captureMonitorPixels(const MonitorInfo &monitor, CaptureData &capture,
     }
     startupTimingMark("output pixels available");
     capture.previewSize = monitor.geometry.size();
+    return true;
+  }
+}
+
+bool captureWindowPixels(const MonitorInfo &monitor, const WindowTarget &window, QImage &image,
+                         QString &error) {
+  StartupTimingScope timing("window pixels");
+  @autoreleasepool {
+    const dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, kScreenCaptureKitTimeout);
+    const CGWindowID wanted = window.stableId.toUInt();
+    // Asked for anew: the kept content is of the displays, and its windows
+    // are those of when it was fetched.
+    SCShareableContent *content = fetchContent(deadline, error);
+    if (!content)
+      return false;
+    SCWindow *found = nil;
+    for (SCWindow *candidate in content.windows)
+      if (candidate.windowID == wanted)
+        found = candidate;
+    if (!found) {
+      error = QStringLiteral("the window has gone");
+      return false;
+    }
+    const QSizeF size = QSizeF::fromCGSize(found.frame.size) * monitor.scale;
+    const std::shared_ptr<ScreenshotAnswer> answer = startScreenshot(
+        [[SCContentFilter alloc] initWithDesktopIndependentWindow:found],
+        QSize(qRound(size.width()), qRound(size.height())));
+    const QImage all = awaitScreenshot(*answer, deadline, error);
+    if (all.isNull())
+      return false;
+    // The part of it on this monitor, which `window` is.
+    const QPointF origin = QPointF(window.rect.topLeft() + monitor.geometry.topLeft()) -
+                           QPointF::fromCGPoint(found.frame.origin);
+    const QRect part((origin * monitor.scale).toPoint(), window.rect.size() * monitor.scale);
+    if (!all.rect().adjusted(-1, -1, 1, 1).contains(part)) {
+      error = QStringLiteral("the window moved");
+      return false;
+    }
+    image = all.copy(part);
     return true;
   }
 }

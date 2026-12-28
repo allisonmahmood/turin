@@ -5,6 +5,7 @@
 #include "capture-request.hpp"
 
 #include <QString>
+#include <QStringList>
 
 #include <optional>
 
@@ -13,6 +14,10 @@ struct AppLaunch {
   /// The command line's request; none when only the app itself was asked
   /// for (Finder, `open`, --agent with nothing else).
   std::optional<CaptureRequest> request;
+  /// What to do with a video instead: --record, as the record shortcut;
+  /// --record-request and its JSON (src/record-request.h); or the path of
+  /// one to open. Empty for none of them.
+  QStringList video;
   /// Whether this process may become the resident app: LaunchServices
   /// started it, or --agent asked. A terminal's Turin instead hands its
   /// request to one LaunchServices starts, so the Screen Recording

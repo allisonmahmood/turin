@@ -6,6 +6,7 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QProcess>
+#include <QSaveFile>
 #include <QStandardPaths>
 #include <QThread>
 #include <algorithm>
@@ -13,9 +14,16 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/file.h>
+#ifdef Q_OS_MACOS
+#include <sys/sysctl.h>
+#else
 #include <sys/syscall.h>
+#endif
 #include <unistd.h>
 
+// macOS: turinRuntimeDir() is with Turin's other directories (snap/src/platform/macos), and
+// Turin.app shows notifications itself, which no recording ever holds.
+#ifndef Q_OS_MACOS
 namespace {
 // Opens notificationIdsPath() and locks it, waiting up to `timeoutMs`. Closing it unlocks.
 // False when it can't be opened or stays locked; it may be open then all the same.
@@ -44,6 +52,7 @@ QString turinRuntimeDir() {
                           QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
     return dir;
 }
+#endif
 
 QString videoOwnerSocketPath() {
     return turinRuntimeDir() + "/video.sock";
@@ -66,6 +75,22 @@ QList<qint64> recordingMarkerPids() {
     return pids;
 }
 
+QString publishRecordingMarker(const QList<qint64> &pids) {
+    QSaveFile marker(recordingMarkerPath());
+    if (marker.open(QIODevice::WriteOnly)) {
+        for (const qint64 pid : pids)
+            marker.write(QByteArray::number(pid) + '\n');
+        if (marker.commit())
+            return {};
+    }
+    return QString("%1 could not be written (%2).").arg(marker.fileName(), marker.errorString());
+}
+
+void removeRecordingMarker() {
+    QFile::remove(recordingMarkerPath());
+}
+
+#ifndef Q_OS_MACOS
 QString notificationIdsPath() {
     return turinRuntimeDir() + "/notifications";
 }
@@ -125,10 +150,18 @@ std::optional<ShownNotifications> takeShownNotifications() {
     file.resize(0);
     return shown;
 }
+#endif
 
 bool processRunning(qint64 pid) {
     if (pid <= 0)
         return false;
+#ifdef Q_OS_MACOS
+    int query[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, int(pid)};
+    kinfo_proc process{};
+    size_t size = sizeof process;
+    return ::sysctl(query, 4, &process, &size, nullptr, 0) == 0 && size > 0 &&
+           process.kp_proc.p_stat != SZOMB;
+#else
     // A pidfd turns readable once the process exits, even before it is reaped, where kill(pid,
     // 0) would still succeed.
     const int fd = int(::syscall(SYS_pidfd_open, pid, 0));
@@ -138,6 +171,7 @@ bool processRunning(qint64 pid) {
     const bool running = ::poll(&exited, 1, 0) == 0;
     ::close(fd);
     return running;
+#endif
 }
 
 std::optional<QJsonObject> askVideoOwner(const QJsonObject &command, int timeoutMs) {

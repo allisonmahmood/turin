@@ -1,6 +1,11 @@
 #include "video-owner.h"
 #include "backend.h"
+#include "child-process.h"
 #include "record-request.h"
+#ifdef Q_OS_MACOS
+#include "capture.hpp"
+#include "macos/app-channel.h"
+#endif
 #include <QCoreApplication>
 #include <QFileInfo>
 #include <QJsonDocument>
@@ -8,7 +13,6 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
-#include <fcntl.h>
 #include <signal.h>
 #include <unistd.h>
 #include <utility>
@@ -77,8 +81,12 @@ void handle(Backend &backend, const QJsonObject &command, const VideoOwnerServer
 // As Omasnap does, says what went wrong when nothing is open to say it.
 void notifyError(const QString &message) {
     std::fprintf(stderr, "%s\n", qPrintable(message));
+#ifdef Q_OS_MACOS
+    sendCaptureNotification(message);
+#else
     // The summary is "Turin", by which a recording takes it down; the body is markup.
     sendNotification({"--app-name", "turin", "-t", "4500", "Turin", message.toHtmlEscaped()});
+#endif
 }
 
 VideoOwner::VideoOwner() : lock(turinRuntimeDir() + "/video.lock") {}
@@ -119,7 +127,7 @@ void VideoOwner::notify(const QString &message) {
 // SIGINT and SIGTERM quit through the event loop rather than killing the process, so the
 // backend's destructor still finalizes a running recording.
 void VideoOwner::handleQuitSignals() {
-    if (::pipe2(quitPipe, O_CLOEXEC | O_NONBLOCK) != 0)
+    if (!openPipe(quitPipe, true))
         return;
     quitting = std::make_unique<QSocketNotifier>(quitPipe[0], QSocketNotifier::Read);
     connect(quitting.get(), &QSocketNotifier::activated, this, [this] {
@@ -133,6 +141,10 @@ void VideoOwner::handleQuitSignals() {
     action.sa_handler = requestQuit;
     sigaction(SIGINT, &action, nullptr);
     sigaction(SIGTERM, &action, nullptr);
+#ifdef Q_OS_MACOS
+    // Turin.app gone: what it recorded with is too, and nobody is left to stop a recording.
+    whenParentExits([] { requestQuit(0); });
+#endif
 }
 
 bool VideoOwner::attach(Backend &backend) {
@@ -171,6 +183,12 @@ bool VideoOwner::attach(Backend &backend) {
             for (const QString &message : std::exchange(pending, {}))
                 notifyError(message);
     });
+#ifdef Q_OS_MACOS
+    connect(&backend, &Backend::changed, this, [&backend, last = QString()]() mutable {
+        if (const QString phase = backend.phase(); std::exchange(last, phase) != phase)
+            tellApp({{"event", "phase"}, {"phase", phase}});
+    });
+#endif
     const QStringList args = QCoreApplication::arguments().mid(1);
     if (args.contains("--record-request")) {
         const auto request = RecordRequest::fromJson(requestArgument(args));

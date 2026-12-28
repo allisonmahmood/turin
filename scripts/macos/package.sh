@@ -75,10 +75,30 @@ ditto "$built" "$app"
 echo '==> Deploying Qt'
 mkdir -p "$app/Contents/PlugIns/platforms"
 cp "$qt/plugins/platforms/libqoffscreen.dylib" "$app/Contents/PlugIns/platforms/"
-"$qt/bin/macdeployqt" "$app" -no-codesign \
+"$qt/bin/macdeployqt" "$app" -no-codesign -qmldir="$repo/qml" \
+  -executable="$app/Contents/MacOS/turin-video" \
   -executable="$app/Contents/PlugIns/platforms/libqoffscreen.dylib"
 # Sparkle uses Apple's networking stack. Qt needs none of these plugins.
 rm -rf -- "$app/Contents/PlugIns/"{tls,networkinformation,sqldrivers}
+# The editor plays through FFmpeg and wears the Basic style alone (src/video-app.cpp), but
+# macdeployqt brings all that its imports could ever mean. Whatever something left still needs,
+# verify-bundle.sh misses.
+rm -f -- "$app/Contents/PlugIns/multimedia/libdarwinmediaplugin.dylib"
+for style in Fusion FluentWinUI3 Imagine Material Universal iOS macOS; do
+  rm -rf -- "$app/Contents/Resources/qml/QtQuick/Controls/$style"
+done
+rm -rf -- "$app/Contents/Resources/qml/QtQuick/"{NativeStyle,Dialogs,Particles,VectorImage,LocalStorage,Timeline}
+find "$app/Contents/PlugIns" -type l ! -exec test -e {} \; -delete
+# A plugin of a module that has just gone has nothing left to point at it.
+while IFS= read -r -d '' plugin; do
+  if ! find -L "$app/Contents/Resources/qml" -samefile "$plugin" 2> /dev/null | grep -q .; then
+    rm -f -- "$plugin"
+  fi
+done < <(find "$app/Contents/PlugIns/quick" -type f -name '*.dylib' -print0 2> /dev/null)
+echo '==> Adding FFmpeg'
+"$here/ffmpeg.sh" "$build/ffmpeg"
+cp "$build/ffmpeg/"{ffmpeg,ffprobe} "$app/Contents/MacOS/"
+cp "$build/ffmpeg/FFmpeg-LICENSE" "$app/Contents/Resources/"
 echo "    plugins: $(cd "$app/Contents/PlugIns" && find . -name '*.dylib' | sed 's|^\./||' | sort | tr '\n' ' ')"
 # Qt opens the Cocoa plugin by name at launch: without it the app opens no window anywhere.
 if [[ ! -f $app/Contents/PlugIns/platforms/libqcocoa.dylib ]]; then
@@ -108,6 +128,27 @@ while IFS= read -r -d '' file; do
     mv -- "$file.arm64" "$file"
   fi
 done < <(find "$app" -type f -print0)
+
+# Frameworks nothing loads any more, until none is left to go. Each names itself once.
+while :; do
+  loaded=$(find "$app/Contents" -type f \( -perm -111 -o -name '*.dylib' \) -exec otool -L {} + 2> /dev/null |
+    sed -nE 's|^.*/(Qt[A-Za-z0-9]+)\.framework/[^:]* \(.*|\1|p' | sort | uniq -c | awk '$1 > 1 { print $2 }')
+  gone=0
+  for framework in "$app"/Contents/Frameworks/Qt*.framework; do
+    if ! grep -qx "$(basename "$framework" .framework)" <<< "$loaded"; then
+      rm -rf -- "$framework"
+      gone=1
+    fi
+  done
+  ((gone)) || break
+done
+# Some of Qt's QML plugins still look for libraries where they were built. The program that loads
+# them says where those are.
+while IFS= read -r -d '' plugin; do
+  while IFS= read -r stray; do
+    install_name_tool -delete_rpath "$stray" "$plugin" 2> /dev/null
+  done < <(otool -l "$plugin" | awk '$1 == "path" { print $2 }' | grep '/lib$' || true)
+done < <(find "$app/Contents/PlugIns/quick" -type f -name '*.dylib' -print0)
 
 identity=${OMACAP_CODESIGN_IDENTITY:-}
 keychain=${OMACAP_SIGN_KEYCHAIN:-}
@@ -141,6 +182,9 @@ done < <(find "$app/Contents/PlugIns" "$app/Contents/Frameworks" -type f \( -nam
 "${sign[@]}" "$sparkle/Versions/Current/Updater.app"
 for framework in "$app"/Contents/Frameworks/*.framework; do
   "${sign[@]}" "$framework"
+done
+for program in ffmpeg ffprobe turin-video; do
+  "${sign[@]}" "$app/Contents/MacOS/$program"
 done
 "${sign[@]}" "$app"
 

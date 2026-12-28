@@ -2,7 +2,7 @@ import QtQuick
 import QtQuick.Layouts
 import Turin
 
-// The backdrop behind the recording: the Omarchy wallpaper, an image, or a colour.
+// The backdrop behind the recording: the desktop's wallpaper, an image, or a colour.
 Popover {
     id: popover
 
@@ -87,7 +87,7 @@ Popover {
 
         Swatch {
             kind: "wallpaper"
-            tooltip: "Omarchy wallpaper"
+            tooltip: Qt.platform.os === "osx" ? "Desktop wallpaper" : "Omarchy wallpaper"
             picture: popover.kind === "wallpaper" ? "file:" + popover.background : ""
             icon: popover.kind === "wallpaper" ? "" : "background"
             onClicked: backend.useWallpaper()

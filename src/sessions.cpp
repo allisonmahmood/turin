@@ -33,6 +33,8 @@ QString recoverableSession(const QString &root) {
     }
     return {};
 }
+#ifndef Q_OS_MACOS // beside Turin's other state there: snap/src/platform/macos/paths-macos.mm
 QString scratchRoot() {
     return QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + "/scratch";
 }
+#endif

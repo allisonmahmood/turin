@@ -25,6 +25,9 @@ struct Edit {
     double windowOpacity = .96;
     bool camera = true, mic = true, desktop = true;
     QString background, color = "#182638";
+    // How round the recorded window's own corners are, as a share of the recording's width: the
+    // frame is never less so, as there is no window outside them. 0 for an area of the screen.
+    double sourceCorner = 0;
     double length() const;
     double sourceTime(double edited) const;
     double editedTime(double source) const;

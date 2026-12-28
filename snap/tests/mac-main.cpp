@@ -14,6 +14,7 @@
 #include "palette-config-smoke.hpp"
 #include "pin-layout-smoke.hpp"
 #include "png-smoke.hpp"
+#include "record-smoke.hpp"
 #include "stitch-smoke.hpp"
 #include "stroke-smoothing-smoke.hpp"
 #include "theme-bridge.hpp"
@@ -130,6 +131,7 @@ int main(int argc, char **argv) {
        [&](QString &error) { return runStrokeSmoothingSmoke(application, error); }},
       {"palette-config", runPaletteConfigSmoke},
       {"pin-layout", runPinLayoutSmoke},
+      {"record", [&](QString &error) { return runRecordSmoke(application, error); }},
       {"look", [&](QString &error) { return runLookSmoke(application, error); }},
       {"appearance", checkAppearance},
   };

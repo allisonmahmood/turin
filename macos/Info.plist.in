@@ -27,6 +27,22 @@
         <string>public.heic</string>
       </array>
     </dict>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>Video</string>
+      <key>CFBundleTypeRole</key>
+      <string>Editor</string>
+      <key>LSHandlerRank</key>
+      <string>Alternate</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>public.mpeg-4</string>
+        <string>com.apple.quicktime-movie</string>
+        <string>com.apple.m4v-video</string>
+        <string>org.matroska.mkv</string>
+        <string>org.webmproject.webm</string>
+      </array>
+    </dict>
   </array>
   <key>CFBundleExecutable</key>
   <string>${MACOSX_BUNDLE_EXECUTABLE_NAME}</string>
@@ -67,7 +83,11 @@
   <true/>
   <key>NSPrincipalClass</key>
   <string>NSApplication</string>
+  <key>NSCameraUsageDescription</key>
+  <string>Turin records your camera beside the screen when you choose one for a recording.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Turin records your microphone with the screen when you choose one for a recording.</string>
   <key>NSScreenCaptureUsageDescription</key>
-  <string>Turin captures your screen when you take a screenshot, so you can annotate, copy and save it.</string>
+  <string>Turin captures your screen when you take a screenshot or record, so you can edit, copy and save it.</string>
 </dict>
 </plist>

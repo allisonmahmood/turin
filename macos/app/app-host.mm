@@ -1,8 +1,9 @@
 /** @fileoverview app-host.hpp. Turin.app stays resident in the menu bar
- *  (LSUIElement): a command line, the global hotkey, the menu bar item,
+ *  (LSUIElement): a command line, the global hotkeys, the menu bar item,
  *  Finder's open requests and shared code's launchTurin() all become
  *  CaptureRequests that one router runs in this process, one capture or
- *  editor session at a time. Captures and image decoding run on workers, and
+ *  editor session at a time. Recordings and videos go to turin-video
+ *  (video-host.hpp). Captures and image decoding run on workers, and
  *  a closed editor is deleted once its workers are done, so the GUI thread,
  *  which the menu bar and the hotkey need, never waits on them. */
 #include "app-host.hpp"
@@ -11,6 +12,7 @@
 #include "cli-path.hpp"
 #include "editor.hpp"
 #include "host-hooks.hpp"
+#include "hotkey-config.hpp"
 #include "menu-bar.hpp"
 #include "onboarding.hpp"
 #include "output-config.hpp"
@@ -22,6 +24,7 @@
 #include "platform.hpp"
 #include "screen-permission.hpp"
 #include "theme-bridge.hpp"
+#include "video-host.hpp"
 #include "video-ipc.h"
 
 #include <QApplication>
@@ -33,6 +36,7 @@
 #include <QFileOpenEvent>
 #include <QFuture>
 #include <QImageReader>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QKeySequence>
@@ -124,9 +128,10 @@ QScreen *screenFor(const MonitorInfo &monitor) {
 }
 
 // The agent socket: one JSON object per line each way, a line at most
-// kMaxMessageBytes. A command line sends {"version", "request"?}, the request
-// already resolved against its own working directory; without a request it
-// only asks whether Turin runs. The app answers {"exitCode", "error"?} once
+// kMaxMessageBytes. A command line sends {"version", "request"?, "video"?},
+// already resolved against its own working directory: a capture's request, or
+// what to do with a video (AppLaunch::video). Without either it only asks
+// whether Turin runs. The app answers {"exitCode", "error"?} once
 // it knows what became of the request: the picker up, the editor open, a
 // quick capture written, or why not.
 
@@ -322,18 +327,19 @@ constexpr int kReplaceMs = 20000;
 /// How often closed editors are checked for workers still running.
 constexpr int kReapMs = 100;
 
-/// Hands `request` to the resident Turin listening at `socketPath`, or only
-/// asks whether one listens when there is none. Its exit code; none when
+/// Hands what `launch` asks for to the resident Turin listening at
+/// `socketPath`, or only asks whether one listens when it asks for nothing. Its exit code; none when
 /// nothing listens there.
-std::optional<int> forward(const QString &socketPath,
-                           const std::optional<CaptureRequest> &request) {
+std::optional<int> forward(const QString &socketPath, const AppLaunch &launch) {
   QLocalSocket socket;
   socket.connectToServer(socketPath);
   if (!socket.waitForConnected(kConnectMs))
     return std::nullopt;
   QJsonObject message{{u"version"_s, QString::fromLatin1(TURIN_VERSION)}};
-  if (request)
-    message.insert(u"request"_s, encodeRequest(*request));
+  if (launch.request)
+    message.insert(u"request"_s, encodeRequest(*launch.request));
+  if (!launch.video.isEmpty())
+    message.insert(u"video"_s, QJsonArray::fromStringList(launch.video));
   socket.write(QJsonDocument(message).toJson(QJsonDocument::Compact) + '\n');
   while (!socket.canReadLine()) {
     // The app may have acted on it, so this does not retry.
@@ -349,11 +355,10 @@ std::optional<int> forward(const QString &socketPath,
 }
 
 /// forward(), once a Turin that is starting up listens.
-std::optional<int> forwardOnceListening(const QString &socketPath,
-                                        const std::optional<CaptureRequest> &request) {
+std::optional<int> forwardOnceListening(const QString &socketPath, const AppLaunch &launch) {
   const QDeadlineTimer deadline(kStartMs);
   do {
-    if (const auto answered = forward(socketPath, request))
+    if (const auto answered = forward(socketPath, launch))
       return answered;
     QThread::msleep(50);
   } while (!deadline.hasExpired());
@@ -409,30 +414,6 @@ QLockFile::LockError takeAgentLock(QLockFile &lock) {
   // longer running still makes it stale.
   lock.setStaleLockTime(0);
   return lock.tryLock(kLockMs) ? QLockFile::NoError : lock.error();
-}
-
-// The capture hotkey, in the user's config. Absent means the default; empty
-// means the user turned it off.
-constexpr auto kHotkeySetting = u"capture/hotkey";
-
-/// ⌥⇧4, beside macOS's own ⌘⇧4.
-QKeySequence defaultHotkey() {
-  return QKeySequence(Qt::AltModifier | Qt::ShiftModifier | Qt::Key_4);
-}
-
-QKeySequence savedHotkey() {
-  const QSettings settings(defaultConfigPath(), QSettings::IniFormat);
-  if (!settings.contains(kHotkeySetting))
-    return defaultHotkey();
-  return QKeySequence::fromString(settings.value(kHotkeySetting).toString(),
-                                  QKeySequence::PortableText);
-}
-
-void saveHotkey(const QKeySequence &hotkey) {
-  const QString path = defaultConfigPath();
-  QDir().mkpath(QFileInfo(path).absolutePath());
-  QSettings settings(path, QSettings::IniFormat);
-  settings.setValue(kHotkeySetting, hotkey.toString(QKeySequence::PortableText));
 }
 
 struct KeyCode {
@@ -528,8 +509,9 @@ std::optional<CarbonHotkey> carbonHotkey(const QKeySequence &hotkey) {
   return CarbonHotkey{*code, carbon};
 }
 
-/// The capture shortcut, registered with Carbon so that it works in
-/// whichever app is in front. GUI thread.
+/// A shortcut registered with Carbon, so that it works in whichever app is
+/// in front. Any number of them: each has its own handler, which leaves the
+/// others' presses alone. GUI thread.
 class GlobalHotkey {
 public:
   /// `pressed` runs inside Carbon's event dispatch, on the GUI thread.
@@ -537,7 +519,7 @@ public:
     const EventTypeSpec spec{kEventClassKeyboard, kEventHotKeyPressed};
     if (InstallApplicationEventHandler(&GlobalHotkey::onEvent, 1, &spec, this, &handler_) != noErr) {
       handler_ = nullptr;
-      qWarning("Could not listen for the capture shortcut");
+      qWarning("Could not listen for a shortcut");
     }
   }
   ~GlobalHotkey() {
@@ -557,7 +539,10 @@ public:
     if (hotkey == current_)
       return true;
     EventHotKeyRef replacement = nullptr;
-    const UInt32 id = ++serial_;
+    // Never the same twice in this process: every handler hears every press,
+    // and tells its own by the id.
+    static UInt32 serial = 0;
+    const UInt32 id = ++serial;
     if (!hotkey.isEmpty()) {
       const auto carbon = carbonHotkey(hotkey);
       // Registered beside the current one first, so a refusal leaves it.
@@ -597,7 +582,6 @@ private:
   EventHandlerRef handler_ = nullptr;
   EventHotKeyRef registered_ = nullptr;
   UInt32 registeredId_ = 0;
-  UInt32 serial_ = 0;
   QKeySequence current_;
 };
 
@@ -802,6 +786,8 @@ public:
   /// and closes for it; a handoff it stopped waiting for opens nothing.
   void route(const CaptureRequest &request, Completion done = {},
              std::shared_ptr<HandoffAnswer> handoff = {});
+  /// Acts on AppLaunch::video. What becomes of it, the user sees.
+  void routeVideo(const QStringList &arguments);
 
 protected:
   bool eventFilter(QObject *watched, QEvent *event) override;
@@ -851,6 +837,8 @@ private:
   };
 
   void routeArguments(const QStringList &arguments);
+  /// Opens an image in the editor, or a video in the video editor.
+  void openFile(const QString &path);
   void prepare(const CaptureRequest &request, Completion done,
                std::shared_ptr<HandoffAnswer> handoff);
   void onPrepared(quint64 serial, Preparation preparation);
@@ -875,7 +863,8 @@ private:
   void watchDisplays();
   void serve(QLocalSocket *client);
   void answer(const QByteArray &line, const std::function<void(const QJsonObject &)> &reply);
-  bool changeHotkey(const QKeySequence &hotkey);
+  bool changeHotkey(Hotkey which, const QKeySequence &chosen);
+  GlobalHotkey &registered(Hotkey which) { return which == Hotkey::Capture ? capture_ : record_; }
   void quit();
 
   QString socketPath_;
@@ -895,11 +884,18 @@ private:
   /// SIGINT and SIGTERM, handled on their own serial queue.
   dispatch_queue_t signalQueue_ = nil;
   std::vector<dispatch_source_t> signalSources_;
-  // Leaves Carbon's dispatch before capturing: the picker may run a while.
-  GlobalHotkey hotkey_{[this] {
+  // Both leave Carbon's dispatch before capturing: the picker may run a while.
+  GlobalHotkey capture_{[this] {
     static_cast<void>(QMetaObject::invokeMethod(
         this, [this] { routeArguments({}); }, Qt::QueuedConnection));
   }};
+  GlobalHotkey record_{[this] {
+    static_cast<void>(QMetaObject::invokeMethod(
+        this, [this] { routeVideo({u"--record"_s}); }, Qt::QueuedConnection));
+  }};
+  /// Declared last, so it goes first: turin-video completes what it records
+  /// while the rest of the app still stands.
+  VideoHost video_;
 };
 
 AppHost::AppHost(QString socketPath) : socketPath_(std::move(socketPath)) {
@@ -964,24 +960,31 @@ bool AppHost::start() {
   warmTextRecognitionOnce();
   watchDisplays();
 
-  const QKeySequence hotkey = savedHotkey();
-  if (!hotkey_.set(hotkey)) {
+  for (const Hotkey which : {Hotkey::Capture, Hotkey::Record}) {
+    const QKeySequence hotkey = savedHotkey(which);
+    if (registered(which).set(hotkey))
+      continue;
     const QString shown = hotkey.toString(QKeySequence::NativeText);
-    qWarning().noquote() << u"Could not register the capture shortcut %1"_s.arg(shown);
+    qWarning().noquote() << u"Could not register the shortcut %1"_s.arg(shown);
     sendCaptureNotification(u"Turin could not take %1, which another app may hold. Choose "
                             u"another shortcut from Turin's menu."_s.arg(shown));
   }
   installMenuBar(
       MenuBarActions{
           .onCapture = [this] { routeArguments({}); },
+          .onRecord = [this] { routeVideo({u"--record"_s}); },
           .onEditClipboard = [this] { routeArguments({u"--clipboard"_s}); },
-          .onOpenFile = [this](const QString &path) { routeArguments({u"--file"_s, path}); },
+          .onOpenFile = [this](const QString &path) { openFile(path); },
           .onOpenOnboarding = [] { showOnboardingWindow([] { prewarmScreenCapture(); }); },
-          .onHotkeyChanged = [this](const QKeySequence &chosen) { return changeHotkey(chosen); },
+          .onHotkeyChanged = [this](Hotkey which, const QKeySequence &chosen) {
+            return changeHotkey(which, chosen);
+          },
           .canRestart = [this] {
             // A closed editor may still be writing. A superseded quick capture
             // can also outlive its request on the global worker pool.
+            // turin-video is part of what an update replaces.
             return !quitting_ && !session_.editor && !pending_ && retired_.isEmpty() &&
+                   !video_.busy() &&
                    std::ranges::none_of(pins_, [](const auto &pin) { return !pin.isNull(); }) &&
                    QThreadPool::globalInstance()->activeThreadCount() == 0 &&
                    std::ranges::none_of(QApplication::topLevelWidgets(), &QWidget::isVisible);
@@ -992,7 +995,8 @@ bool AppHost::start() {
           },
           .onQuit = [this] { quit(); },
       },
-      hotkey_.current());
+      capture_.current(), record_.current());
+  connect(&video_, &VideoHost::recordingChanged, this, &showRecording);
   // Finder's open requests reach the application object, and a closed
   // editor's deletion reaches its editor.
   qApp->installEventFilter(this);
@@ -1003,8 +1007,7 @@ bool AppHost::eventFilter(QObject *watched, QEvent *event) {
   // Open With in Finder, an image dropped on the app, `open -a Turin a.png`.
   if (event->type() == QEvent::FileOpen && watched == qApp) {
     const auto *open = static_cast<QFileOpenEvent *>(event);
-    const QString path = open->file().isEmpty() ? open->url().toLocalFile() : open->file();
-    routeArguments({u"--file"_s, path});
+    openFile(open->file().isEmpty() ? open->url().toLocalFile() : open->file());
     return true;
   }
   // The session's editor closed (WA_DeleteOnClose): it is hidden, and goes
@@ -1021,6 +1024,17 @@ void AppHost::installLauncher() {
   // pin, W between the editors) comes back here. The arguments resolve on
   // the launching thread, often a worker; the request runs on this one.
   setTurinLauncher([host = QPointer<AppHost>(this)](const QStringList &arguments) {
+    // The picker's Record, with no turin-video running to take it.
+    if (arguments.value(0) == u"--record-request"_s) {
+      QObject *application = QCoreApplication::instance();
+      return application && QMetaObject::invokeMethod(
+                                application,
+                                [host, arguments] {
+                                  if (host)
+                                    host->routeVideo(arguments);
+                                },
+                                Qt::QueuedConnection);
+    }
     auto request = requestFor(arguments);
     if (!request) {
       qWarning().noquote() << request.error().message;
@@ -1129,8 +1143,17 @@ void AppHost::answer(const QByteArray &line,
     return reply(replyJson(
         1, u"Turin %1 is running; quit it from the menu bar to use Turin %2"_s.arg(
                QLatin1StringView(TURIN_VERSION), version.toString())));
-  if (unknownKey(message, {u"version"_s, u"request"_s}))
+  if (unknownKey(message, {u"version"_s, u"request"_s, u"video"_s}))
     return reply(replyJson(2, u"Turin could not read the request"_s));
+  if (message.contains(u"video"_s)) {
+    QStringList arguments;
+    for (const QJsonValue &argument : message[u"video"_s].toArray())
+      arguments.append(argument.toString());
+    if (arguments.isEmpty() || message.contains(u"request"_s))
+      return reply(replyJson(2, u"Turin could not read the request"_s));
+    routeVideo(arguments);
+    return reply(replyJson(0));
+  }
   if (!message.contains(u"request"_s))
     return reply(replyJson(0));
   if (!message[u"request"_s].isObject())
@@ -1150,6 +1173,23 @@ void AppHost::routeArguments(const QStringList &arguments) {
     return;
   }
   route(*request);
+}
+
+void AppHost::openFile(const QString &path) {
+  if (const QString video = videoArgument({path}); !video.isEmpty())
+    routeVideo({video});
+  else
+    routeArguments({u"--file"_s, path});
+}
+
+void AppHost::routeVideo(const QStringList &arguments) {
+  if (quitting_ || !restartDeadline_.hasExpired())
+    return;
+  dismissLoginOffer();
+  if (arguments.value(0) == u"--record"_s)
+    video_.recordKey([this] { routeArguments({u"--record-picker"_s}); });
+  else
+    video_.run(arguments);
 }
 
 void AppHost::route(const CaptureRequest &request, Completion done,
@@ -1298,6 +1338,8 @@ Outcome AppHost::openPicker(const CaptureRequest &request, CaptureData capture) 
   QScreen *screen = screenFor(capture.monitor);
   auto *editor = new CaptureEditor(std::move(capture), request.captureMode,
                                    request.quickOutputMode, {}, nullptr, request.editorWindowMode);
+  if (request.recordPicker)
+    editor->setRecordMode(true);
   return present(attach(editor, screen, false));
 }
 
@@ -1458,10 +1500,10 @@ Outcome AppHost::openPin(const CaptureRequest::Pin &pin) {
   return {};
 }
 
-bool AppHost::changeHotkey(const QKeySequence &hotkey) {
-  if (!hotkey_.set(hotkey))
+bool AppHost::changeHotkey(Hotkey which, const QKeySequence &chosen) {
+  if (!registered(which).set(chosen))
     return false;
-  saveHotkey(hotkey);
+  saveHotkey(which, chosen);
   return true;
 }
 
@@ -1509,8 +1551,8 @@ int runApp(const AppLaunch &launch) {
     return 1;
   }
   const QString socketPath = QDir(runtime).filePath(u"agent.sock"_s);
-  if (const auto answered = forward(socketPath, launch.request)) {
-    if (!launch.request)
+  if (const auto answered = forward(socketPath, launch)) {
+    if (!launch.request && launch.video.isEmpty())
       qInfo("Turin is already running");
     return *answered;
   }
@@ -1522,7 +1564,7 @@ int runApp(const AppLaunch &launch) {
                 "Turin --agent");
       return 1;
     }
-    if (const auto answered = forwardOnceListening(socketPath, launch.request))
+    if (const auto answered = forwardOnceListening(socketPath, launch))
       return *answered;
     qCritical("Turin.app started but did not answer");
     return 1;
@@ -1533,7 +1575,7 @@ int runApp(const AppLaunch &launch) {
     if (locked == QLockFile::LockFailedError) {
       // Another Turin is becoming the resident app: it takes the request
       // once it listens.
-      if (const auto answered = forwardOnceListening(socketPath, launch.request))
+      if (const auto answered = forwardOnceListening(socketPath, launch))
         return *answered;
     }
     qCritical("Could not become the resident Turin: %s is held or unusable",
@@ -1545,6 +1587,8 @@ int runApp(const AppLaunch &launch) {
     return 1;
   if (launch.request)
     host.route(*launch.request);
+  if (!launch.video.isEmpty())
+    host.routeVideo(launch.video);
   return QApplication::exec();
 }
 

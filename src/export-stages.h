@@ -78,7 +78,7 @@ template <typename T> class Channel {
     std::exception_ptr error;
 };
 
-// An FFmpeg run. What it complains about goes to memory, not to a pipe: nobody reads that
+// An FFmpeg run. What it complains about goes to a private file, not to a pipe: nobody reads that
 // before the end, and over a damaged recording FFmpeg says enough to fill a pipe, where it
 // would wait for good.
 class Ffmpeg {
