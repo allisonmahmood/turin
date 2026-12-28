@@ -22,6 +22,7 @@
 #include <QTimer>
 #include <QWidget>
 
+#include <array>
 #include <optional>
 #include <memory>
 
@@ -516,7 +517,7 @@ public:
   void setRecordMode(bool record);
   [[nodiscard]] bool recordModeForTest() const { return recordMode_; }
   [[nodiscard]] QPoint modeSwitchCenterForTest(bool record) const {
-    return modeSwitchRects().value(record ? 1 : 0).center().toPoint();
+    return modeSwitchRects()[record ? 1 : 0].center().toPoint();
   }
   /// Whether an area is picked and the record bar is up. Test accessor.
   [[nodiscard]] bool recordBarShownForTest() const { return phase_ == Phase::Record; }
@@ -821,7 +822,7 @@ private:
   void applyLookControl(const QString &id);
   [[nodiscard]] QString lookStatus(const CaptureLook &look) const;
   /// The picker's Screenshot | Record switch, and which segment is where.
-  [[nodiscard]] QVector<QRectF> modeSwitchRects() const;
+  [[nodiscard]] std::array<QRectF, 2> modeSwitchRects() const;
   void paintModeSwitch(QPainter &painter);
   /// A control on the record bar or in its open device menu.
   struct RecordBarItem {

@@ -6260,9 +6260,9 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
     // The mode switch takes a plain click; a drag that starts on it selects,
     // as the top strip always has.
     modeSwitchPress_ = -1;
-    const QVector<QRectF> modes = modeSwitchRects();
-    for (qsizetype index = 0; index < modes.size(); ++index)
-      if (modes.at(index).contains(cursor_))
+    const auto modes = modeSwitchRects();
+    for (size_t index = 0; index < modes.size(); ++index)
+      if (modes[index].contains(cursor_))
         modeSwitchPress_ = static_cast<int>(index);
     if (!recordMode_)
       trackRecentsHover();
