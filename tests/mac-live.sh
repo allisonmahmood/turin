@@ -20,18 +20,40 @@ ditto dist/Turin.app "$app"
 
 # What a person allows in System Settings. Keyed to the app alone, so a recording that starts at all
 # shows that turin-video records as Turin.
+user=$HOME/Library/Application\ Support/com.apple.TCC/TCC.db
+system=/Library/Application\ Support/com.apple.TCC/TCC.db
+tcc() { # As root, which may leave the user's database with files of its own.
+  sudo sqlite3 "$1" "$2"
+  sudo chown "$(id -un)" "$user"*
+}
 grant() {
   local database=$1 service=$2 requirement
   codesign -d -r- "$app" 2>&1 | sed -nE 's/^(# )?designated => /=/p' > "$out/requirement"
   csreq -r "$(cat "$out/requirement")" -b "$out/requirement.bin"
   requirement=$(xxd -p "$out/requirement.bin" | tr -d '\n')
-  sudo sqlite3 "$database" "INSERT OR REPLACE INTO access
+  tcc "$database" "INSERT OR REPLACE INTO access
     (service, client, client_type, auth_value, auth_reason, auth_version, csreq, flags, indirect_object_identifier)
     VALUES ('$service', 'dev.omacap.OmaCap', 0, 2, 4, 1, X'$requirement', 0, 'UNUSED');"
 }
-grant "/Library/Application Support/com.apple.TCC/TCC.db" kTCCServiceScreenCapture
-grant "$HOME/Library/Application Support/com.apple.TCC/TCC.db" kTCCServiceMicrophone
+grant "$system" kTCCServiceScreenCapture
+grant "$user" kTCCServiceMicrophone
+# What this script itself runs as may work the mouse and the keyboard.
+for client in /bin/bash /opt/hca/hosted-compute-agent /usr/local/opt/runner/provisioner/provisioner; do
+  tcc "$system" "INSERT OR REPLACE INTO access
+    (service, client, client_type, auth_value, auth_reason, auth_version, flags, indirect_object_identifier)
+    VALUES ('kTCCServicePostEvent', '$client', 1, 2, 4, 1, 0, 'UNUSED');"
+done
+# macOS also asks every month whether an app may go on capturing without its own picker.
+approvals="$HOME/Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals.plist"
+mkdir -p "$(dirname "$approvals")"
+for name in "$turin" dev.omacap.OmaCap; do
+  defaults write "$approvals" "$name" -date '3024-01-01 00:00:00 +0000'
+done
 sudo killall tccd 2> /dev/null || true
+killall cfprefsd replayd 2> /dev/null || true
+# The Dock would lie over where the HUD must not show.
+defaults write com.apple.dock autohide -bool true
+killall Dock || true
 
 xcrun clang++ -std=c++20 -fobjc-arc -mmacosx-version-min=15.0 -framework AppKit \
   -framework AVFoundation -framework QuartzCore tests/mac-target.mm -o "$out/target"

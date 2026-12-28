@@ -219,6 +219,7 @@ bool checkWholeWindows(QApplication &application, QString &error) {
     problem = QStringLiteral("made up");
     image = QImage(window.rect.size() * monitor.scale, QImage::Format_ARGB32_Premultiplied);
     image.fill(own);
+    image.setPixelColor(image.width() - 1, image.height() - 1, Qt::transparent); // a round corner
     return possible.load() && window.stableId == QStringLiteral("41");
   };
   const auto open = [&](CaptureEditor &editor) {
@@ -242,6 +243,8 @@ bool checkWholeWindows(QApplication &application, QString &error) {
   if (taken.composedSourceForTest().pixelColor(covered) != own ||
       taken.composedSourceForTest().pixelColor(1100, 700) != cover)
     return fail("A covered window's screenshot holds what covered it, or more than the window");
+  if (taken.composedSourceForTest().pixelColor(999, 799).alpha() != 0)
+    return fail("What covered a window shows outside its round corner");
   taken.close();
 
   // Pointed at, it shows in front, and one fetch is enough.

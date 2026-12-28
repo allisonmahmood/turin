@@ -109,10 +109,15 @@ else()
   target_include_directories(turin-video-core SYSTEM PRIVATE "${ONNXRUNTIME_INCLUDE_DIR}")
 endif()
 
+set(TURIN_VIDEO_RESOURCES resources.qrc)
+if(NOT APPLE)
+  # The capture worker and the model that finds the person, which a Mac has its own of.
+  list(APPEND TURIN_VIDEO_RESOURCES resources-linux.qrc)
+endif()
 qt_add_executable(turin-video
   src/video-main.cpp
   src/video-app.cpp src/video-app.h
-  resources.qrc
+  ${TURIN_VIDEO_RESOURCES}
 )
 target_compile_options(turin-video PRIVATE -Wall -Wextra)
 target_link_libraries(turin-video PRIVATE turin-video-core omasnap-core)
@@ -121,7 +126,7 @@ target_link_libraries(turin-video PRIVATE turin-video-core omasnap-core)
 set_target_properties(turin-video PROPERTIES QT_QML_MODULE_NO_IMPORT_SCAN TRUE)
 
 if(BUILD_TESTING)
-  qt_add_executable(turin-tests tests/integration.cpp resources.qrc)
+  qt_add_executable(turin-tests tests/integration.cpp ${TURIN_VIDEO_RESOURCES})
   target_link_libraries(turin-tests PRIVATE turin-video-core Qt6::Concurrent Qt6::Test)
   set_target_properties(turin-tests PROPERTIES QT_QML_MODULE_NO_IMPORT_SCAN TRUE)
 endif()

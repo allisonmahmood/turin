@@ -3,8 +3,9 @@
 # system's libraries. The licence is the LGPL: no GPL part is enabled, so no x264. MP4s are made
 # with Apple's encoder instead.
 # Usage: scripts/macos/ffmpeg.sh DIRECTORY
-#   leaves ffmpeg, ffprobe, their licence and how they were built in DIRECTORY, and does nothing
-#   when they are there already.
+#   leaves ffmpeg, ffprobe, their licence, how they were built and the source they were built from
+#   in DIRECTORY, and does nothing when they are there already. The licence asks that the source be
+#   had where the programs are: stage-release.sh puts it beside the disk image.
 # Raise the version together with its checksum, from https://ffmpeg.org/releases/.
 set -euo pipefail
 version=9.1
@@ -28,8 +29,8 @@ options=(
   --disable-filters
   --enable-filter=aformat,alimiter,amix,anull,apad,aresample,asetpts,atrim,concat,copy,crop
   --enable-filter=format,fps,null,palettegen,paletteuse,pan,scale,setpts,split,tpad,trim
-  # With lavfi above, what verify-bundle.sh makes its recording of.
-  --enable-filter=sine,testsrc2
+  # With lavfi above, what verify-bundle.sh and tests/mac-live.sh need.
+  --enable-filter=sine,testsrc2,tile
   --disable-bsfs --enable-bsf=aac_adtstoasc,extract_extradata,h264_mp4toannexb,hevc_mp4toannexb,setts,vp9_superframe_split
 )
 
@@ -49,10 +50,12 @@ cd "$work/ffmpeg-$version"
   tail -n 20 "$work/configure.log" ffbuild/config.log >&2
   exit 1
 }
-if ! grep -q '^#define CONFIG_GPL 0' config.h || ! grep -q '^#define CONFIG_NONFREE 0' config.h; then
-  echo 'FFmpeg was configured with parts Turin may not ship.' >&2
-  exit 1
-fi
+for part in GPL NONFREE VERSION3; do
+  if ! grep -q "^#define CONFIG_$part 0" config.h; then
+    echo "FFmpeg was configured with $part parts, which Turin doesn't ship." >&2
+    exit 1
+  fi
+done
 make -j "$(sysctl -n hw.ncpu)" ffmpeg ffprobe > "$work/make.log" 2>&1 || {
   tail -n 40 "$work/make.log" >&2
   exit 1
@@ -60,9 +63,12 @@ make -j "$(sysctl -n hw.ncpu)" ffmpeg ffprobe > "$work/make.log" 2>&1 || {
 mkdir -p "$out"
 strip ffmpeg ffprobe
 cp ffmpeg ffprobe "$out/"
+rm -f -- "$out/"ffmpeg-*.tar.xz
+cp "$work/ffmpeg.tar.xz" "$out/ffmpeg-$version.tar.xz"
 {
-  echo "FFmpeg $version, unmodified, from https://ffmpeg.org/releases/ffmpeg-$version.tar.xz"
-  echo "SHA-256 $sha256"
+  echo "FFmpeg $version, unmodified. Its source is ffmpeg-$version.tar.xz, beside the disk image at"
+  echo "https://github.com/allisonmahmood/turin/releases, and as published at"
+  echo "https://ffmpeg.org/releases/ffmpeg-$version.tar.xz (SHA-256 $sha256)."
   echo "Built by Turin's scripts/macos/ffmpeg.sh with:"
   printf '  %s\n' "${options[@]}"
   echo

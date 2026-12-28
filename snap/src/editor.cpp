@@ -983,7 +983,9 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
     raising_ = false;
     // The picker may have gone to another monitor, with windows of its own.
     if (raised.index < capture_.windows.size() &&
-        capture_.windows.at(raised.index).stableId == raised.stableId)
+        capture_.monitor.displayId == raised.displayId &&
+        capture_.windows.at(raised.index).stableId == raised.stableId &&
+        capture_.windows.at(raised.index).rect == raised.rect)
       raised_.insert(raised.index, raised.image);
     const int picked = std::exchange(pickAfterRaise_, -1);
     if (picked >= 0 && isVisible() && phase_ == Phase::Select && !dragging_)
@@ -4074,7 +4076,11 @@ void CaptureEditor::raiseWindow(int index) {
   raiseWatcher_.setFuture(QtConcurrent::run(
       [index, monitor = capture_.monitor, window = capture_.windows.at(index),
        pixels = windowPixels_] {
-        RaisedWindow raised{.index = index, .stableId = window.stableId, .image = {}};
+        RaisedWindow raised{.index = index,
+                            .displayId = monitor.displayId,
+                            .rect = window.rect,
+                            .stableId = window.stableId,
+                            .image = {}};
         if (QString error; !pixels(monitor, window, raised.image, error)) {
           qWarning().noquote() << "Could not capture a covered window:" << error;
           raised.image = {};
@@ -4095,8 +4101,10 @@ void CaptureEditor::chooseWindow(int index) {
   chosenWindow_ = index;
   selection_ = QRectF(capture_.windows.at(index).rect);
   if (const QImage raised = raised_.value(index); !recordMode_ && !raised.isNull()) {
-    // In front of what covered it, as if the user had clicked it first.
+    // In place of what the screen showed there: where the window is clear, as
+    // outside its round corners, nothing of what covered it may stay.
     QPainter painter(&capture_.source);
+    painter.setCompositionMode(QPainter::CompositionMode_Source);
     painter.drawImage(sourceRect(selection_), raised);
     painter.end();
     pristineSource_ = capture_.source;

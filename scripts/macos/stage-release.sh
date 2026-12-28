@@ -35,4 +35,6 @@ requirement=$(codesign -d -r- dist/Turin.app 2>&1 | sed -nE 's/^(# )?designated 
 [[ $(gh release view "$tag" --json isDraft,databaseId --jq 'select(.isDraft) | .databaseId') == "${draft#*$'\t'}" ]] || {
   echo "The draft changed during packaging. Nothing was uploaded." >&2; exit 1;
 }
-gh release upload "$tag" "dist/Turin-$version-arm64.dmg" dist/appcast.xml dist/MACOS.txt --clobber
+# FFmpeg's source goes where the programs built from it do, as its licence asks.
+gh release upload "$tag" "dist/Turin-$version-arm64.dmg" dist/appcast.xml dist/MACOS.txt \
+  "${BUILD_DIR:-$PWD/build-macos}/ffmpeg/"ffmpeg-*.tar.xz --clobber

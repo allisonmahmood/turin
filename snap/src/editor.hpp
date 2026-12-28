@@ -1222,6 +1222,10 @@ private:
   /// What captureWindowPixels() made of a covered window.
   struct RaisedWindow {
     int index = -1;
+    /// Where it was asked for: a window over two monitors shows another part
+    /// of itself on each.
+    quint32 displayId = 0;
+    QRect rect;
     QString stableId;
     QImage image;
   };
