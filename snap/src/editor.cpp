@@ -3767,11 +3767,12 @@ void CaptureEditor::prepareFirstPaint() {
 }
 
 bool CaptureEditor::canFollowPointer() const {
-  // Only an overlay that has picked nothing yet; a pick belongs to its monitor.
+  // Only an overlay that has picked nothing yet; a pick belongs to its monitor,
+  // as does one still waiting for its window's pixels.
   // Not one a recording has taken off the screen (RecordingConcealment).
   return !windowedPresentation_ && captureMode_ != CaptureMode::File &&
          phase_ == Phase::Select && !capturePending_ && !dragging_ &&
-         selection_.isEmpty() && !scrollPanel_ && !busy_ &&
+         selection_.isEmpty() && pickAfterRaise_ < 0 && !scrollPanel_ && !busy_ &&
          !testAttribute(Qt::WA_DontShowOnScreen);
 }
 

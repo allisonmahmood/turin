@@ -135,4 +135,4 @@ sleep 5
 cp "$(newest)" "$out/picked.mov"
 [[ $(newest) != "$before" ]] || { echo "FAIL: the picker recorded nothing" >&2; exit 1; }
 screencapture -x "$out/after-screen.png"
-python3 -I tests/mac-live-check.py check "$out" "$covered_x" "$covered_y"
+python3 -I tests/mac-live-check.py check "$out" "$covered_x" "$covered_y" "$mic"

@@ -38,6 +38,9 @@ stamp="$version $sha256 $(shasum -a 256 "$script" | cut -d' ' -f1)"
 if [[ -x $out/ffmpeg && -x $out/ffprobe && $(cat "$out/stamp" 2> /dev/null) == "$stamp" ]]; then
   exit 0
 fi
+# Absolute: the build runs elsewhere.
+mkdir -p "$out"
+out=$(cd -- "$out" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 echo "==> Building FFmpeg $version"
@@ -60,7 +63,6 @@ make -j "$(sysctl -n hw.ncpu)" ffmpeg ffprobe > "$work/make.log" 2>&1 || {
   tail -n 40 "$work/make.log" >&2
   exit 1
 }
-mkdir -p "$out"
 strip ffmpeg ffprobe
 cp ffmpeg ffprobe "$out/"
 rm -f -- "$out/"ffmpeg-*.tar.xz

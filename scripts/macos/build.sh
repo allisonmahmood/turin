@@ -36,6 +36,7 @@ esac
 echo '*' > "$build/.gitignore"
 cmake --build "$build" --parallel "${JOBS:-$(sysctl -n hw.ncpu)}" "$@"
 if ((run_tests)); then
+  build=$(cd -- "$build" && pwd) # ctest runs each test in its own directory
   # turin-movie-tests reads its movies back with the FFmpeg the app carries.
   "$repo/scripts/macos/ffmpeg.sh" "$build/ffmpeg"
   PATH=$build/ffmpeg:$PATH ctest --test-dir "$build" --output-on-failure --no-tests=error

@@ -4,8 +4,8 @@
 request TARGET.json screen|area|window MICS   prints a recording request (src/record-request.h)
 places TARGET.json                            prints a point of the target in the open, and one
                                               under the cover, from the screen's top left
-check DIRECTORY X Y                           judges what mac-live.sh left there; X Y is the
-                                              covered point
+check DIRECTORY X Y MICS                      judges what mac-live.sh left there; X Y is the
+                                              covered point, MICS as for the requests
 """
 
 import array
@@ -108,8 +108,6 @@ def flashes(frames, rate):
 
 
 def in_step(movie, seen, title):
-    if title not in movie.names:
-        return
     heard = movie.onsets(title)
     pairs = [(min(heard, key=lambda h: abs(h - s), default=99), s) for s in seen]
     off = [round(h - s, 3) for h, s in pairs]
@@ -127,7 +125,7 @@ def picture(path, crop=""):
     return tuple(map(int, size.decode().strip().split(","))), pixels(raw)
 
 
-def check(directory, covered_x, covered_y):
+def check(directory, covered_x, covered_y, mics):
     out = Path(directory)
     shown = json.loads((out / "target.json").read_text())
     native = lambda size: int(round(size * shown["scale"])) // 2 * 2
@@ -135,11 +133,13 @@ def check(directory, covered_x, covered_y):
     screen = Movie(out / "screen.mov")
     expect((screen.width, screen.height) == (native(shown["width"]), native(shown["height"])),
            f"the whole screen at its own size: {screen.width}x{screen.height}")
-    expect(set(screen.names) >= {"Screen", "Desktop"}, f"named tracks: {screen.names}")
+    sounds = ["Microphone", "Desktop"] if int(mics) else ["Desktop"]
+    expect(set(screen.names) == {"Screen", *sounds}, f"named tracks: {screen.names}")
     seen = flashes(screen.frames(60, 1, 1, "crop=iw/8:ih/8:0:ih*6/8,"), 60)
     expect(len(seen) >= 3, f"flashes seen: {seen}")
-    in_step(screen, seen, "Desktop")
-    in_step(screen, seen, "Microphone")
+    for title in sounds:
+        if title in screen.names:
+            in_step(screen, seen, title)
     # The HUD sits at the bottom of a whole screen, the countdown was in its middle: over the back
     # window alone, any pixel of either would show.
     wide, high = shown["width"], shown["height"]
