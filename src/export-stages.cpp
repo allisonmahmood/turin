@@ -137,7 +137,7 @@ FrameSource::FrameSource(const QStringList &args, qsizetype frameBytes, Prepare 
         throw;
     }
     ::close(pipe.write);
-    reader = std::jthread([this, fd = pipe.read, frameBytes, prepare = std::move(prepare)] {
+    reader = std::thread([this, fd = pipe.read, frameBytes, prepare = std::move(prepare)] {
         read(fd, frameBytes, prepare);
         ::close(fd);
     });
@@ -201,7 +201,7 @@ FrameSink::FrameSink(const QStringList &args, qsizetype frameBytes) : frameBytes
         throw;
     }
     ::close(pipe.read);
-    writer = std::jthread([this, fd = pipe.write] {
+    writer = std::thread([this, fd = pipe.write] {
         send(fd);
         ::close(fd);
     });
