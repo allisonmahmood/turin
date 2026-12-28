@@ -35,7 +35,8 @@ options=(
 )
 
 stamp="$version $sha256 $(shasum -a 256 "$script" | cut -d' ' -f1)"
-if [[ -x $out/ffmpeg && -x $out/ffprobe && $(cat "$out/stamp" 2> /dev/null) == "$stamp" ]]; then
+if [[ -x $out/ffmpeg && -x $out/ffprobe && -s $out/FFmpeg-LICENSE && -s $out/ffmpeg-$version.tar.xz &&
+      $(cat "$out/stamp" 2> /dev/null) == "$stamp" ]]; then
   exit 0
 fi
 # Absolute: the build runs elsewhere.

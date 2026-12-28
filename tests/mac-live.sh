@@ -46,7 +46,7 @@ done
 # macOS also asks every month whether an app may go on capturing without its own picker.
 approvals="$HOME/Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals.plist"
 mkdir -p "$(dirname "$approvals")"
-for name in "$turin" dev.omacap.OmaCap; do
+for name in "$turin" "$app/Contents/MacOS/turin-video" dev.omacap.OmaCap; do
   defaults write "$approvals" "$name" -date '3024-01-01 00:00:00 +0000'
 done
 sudo killall tccd 2> /dev/null || true

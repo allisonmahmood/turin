@@ -14,9 +14,12 @@ names = tuple(sys.argv[1:]) or ("Turin", "turin")
 time.sleep(5)  # macOS writes a report a moment after the crash
 reports = sorted((Path.home() / "Library/Logs/DiagnosticReports").glob("*.ips"), key=lambda f: f.stat().st_mtime)
 for report in [r for r in reports if r.name.startswith(names)][-6:]:
-    crash = json.loads(report.read_text().split("\n", 1)[1])
+    header, body = report.read_text().split("\n", 1)
+    if json.loads(header).get("bug_type") != "309":  # hangs and the like have no crashed thread
+        continue
+    crash = json.loads(body)
     print(f"== {report.name}: {crash.get('exception')}")
     images = crash.get("usedImages", [])
     for frame in crash["threads"][crash.get("faultingThread", 0)]["frames"][:40]:
         image = images[frame["imageIndex"]].get("name", "?")
-        print(f"   {image:28} {frame.get('symbol', hex(frame['imageOffset']))} + {frame.get('symbolLocation', '')}")
+        print(f"   {image:28} {frame.get('symbol') or hex(frame.get('imageOffset', 0))} + {frame.get('symbolLocation', '')}")

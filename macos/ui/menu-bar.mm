@@ -540,10 +540,14 @@ NSArray *documentTypes() {
   for (NSString *identifier in @[
          @"public.png", @"public.jpeg", @"public.heic", @"public.tiff", @"org.webmproject.webp",
          @"com.microsoft.bmp", @"com.compuserve.gif", @"public.mpeg-4",
-         @"com.apple.quicktime-movie", @"com.apple.m4v-video", @"org.matroska.mkv",
-         @"org.webmproject.webm"
+         @"com.apple.quicktime-movie", @"com.apple.m4v-video"
        ]) {
     if (id found = [type typeWithIdentifier:identifier])
+      [types addObject:found];
+  }
+  // macOS has no types of its own for these: whichever app's it goes by.
+  for (NSString *extension in @[ @"mkv", @"webm" ]) {
+    if (id found = [type typeWithFilenameExtension:extension])
       [types addObject:found];
   }
   return types;

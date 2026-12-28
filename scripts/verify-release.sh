@@ -61,6 +61,8 @@ grep -Fxq "Commit: $commit" "$assets/MACOS.txt"
 requirement=$(grep '^Designated requirement: identifier ' "$assets/MACOS.txt")
 (cd "$assets" && sha256sum "Turin-$version-arm64.dmg" appcast.xml | cmp - <(tail -n +3 MACOS.txt))
 scripts/updates/verify-appcast.py "$assets" "$version"
+# The Mac app carries FFmpeg, whose licence asks for its source where the app is.
+compgen -G "$assets/ffmpeg-*.tar.xz" > /dev/null || { echo "The draft lacks FFmpeg's source." >&2; exit 1; }
 latest=$(gh release view --json tagName --jq .tagName)
 [[ $(vercmp "$version" "${latest#v}") -gt 0 ]] || { echo "Version must increase" >&2; exit 1; }
 # v0.2.2 was Linux-only. Once Macs are enrolled, preserve the identity
