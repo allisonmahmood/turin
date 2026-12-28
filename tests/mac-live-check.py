@@ -10,7 +10,6 @@ check DIRECTORY X Y MICS                      judges what mac-live.sh left there
 
 import array
 import json
-import statistics
 import subprocess
 import sys
 from pathlib import Path
@@ -103,18 +102,19 @@ def pixels(frame):
 
 
 def flashes(frames, rate):
-    """When the first pixel turns white."""
+    """When the first pixel turns white, and for how long."""
     lit = [near(pixels(f)[0], WHITE, 40) for f in frames]
-    return [i / rate for i in range(1, len(lit)) if lit[i] and not lit[i - 1]]
+    starts = [i for i in range(1, len(lit)) if lit[i] and not lit[i - 1]]
+    return [(i / rate, (lit + [False]).index(False, i) / rate - i / rate) for i in starts]
 
 
 def in_step(movie, seen, title):
     heard = movie.onsets(title)
-    pairs = [(min(heard, key=lambda h: abs(h - s), default=99), s) for s in seen]
+    pairs = [(min(heard, key=lambda h: abs(h - s), default=99), s) for s, _ in seen]
     off = [round(h - s, 3) for h, s in pairs]
     # A hosted Mac draws some flashes late, by a tenth of a second or two. None shows before its
     # sound, but for the little longer that playing one takes: a picture that does has the wrong time.
-    expect(len(off) >= 2 and max(off) <= 0.1 and statistics.median(off) >= -0.1,
+    expect(len(off) >= 2 and len({h for h, _ in pairs}) == len(off) and min(off) >= -0.25 and max(off) <= 0.1,
            f"{title} is in step with the picture: {off} s")
 
 
@@ -138,7 +138,8 @@ def check(directory, covered_x, covered_y, mics):
     sounds = ["Microphone", "Desktop"] if int(mics) else ["Desktop"]
     expect(set(screen.names) == {"Screen", *sounds}, f"named tracks: {screen.names}")
     seen = flashes(screen.frames(60, 1, 1, "crop=iw/8:ih/8:0:ih*6/8,"), 60)
-    expect(len(seen) >= 3, f"flashes seen: {seen}")
+    expect(len(seen) >= 3 and max(length for _, length in seen) <= 0.3,
+           f"flashes as short as they were: {[(round(at, 2), round(length, 2)) for at, length in seen]}")
     for title in sounds:
         if title in screen.names:
             in_step(screen, seen, title)

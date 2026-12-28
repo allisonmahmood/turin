@@ -35,9 +35,10 @@ own is in [`src/macos/`](../src/macos/).
   timestamp is on the host clock. The movie holds what happened from the end of
   the countdown until the stop, on every track. The newest picture from before
   opens it, and the last one is held until its end, because a still screen
-  sends none. ScreenCaptureKit can stamp the first picture after a still moment
-  too early, so that one goes by its arrival (`drawnAt()`). Sound is placed by its timestamps: gaps become silence, overlaps
-  go, and a device whose clock runs off is held within a few milliseconds.
+  sends none. ScreenCaptureKit holds a picture back until the screen is next
+  drawn, so the HUD draws 30 times a second. Sound is placed by its
+  timestamps: gaps become silence, overlaps go, and a device whose clock runs
+  off is held within a few milliseconds.
 - **The file** is a QuickTime movie with named tracks, written in fragments, so
   one cut short still opens. Its names are how Turin finds the camera, the
   microphone and the desktop's sound when it opens the movie again.

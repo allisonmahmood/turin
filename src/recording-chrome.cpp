@@ -216,7 +216,14 @@ RecordingChrome::RecordingChrome(const RecordRequest &request, const QString &st
                         if (!cleared)
                             paintCountdown(painter, bounds);
                     });
+#ifdef Q_OS_MACOS
+    // ScreenCaptureKit can hold a picture back until something on the screen is drawn again, then
+    // stamps it with the time it began to: up to a second off what it shows, and off the sound.
+    // The HUD, which it leaves out, therefore draws all the time.
+    tick.setInterval(33);
+#else
     tick.setInterval(1000);
+#endif
     connect(&tick, &QTimer::timeout, this, [this] {
         if (hud)
             hud->update();
