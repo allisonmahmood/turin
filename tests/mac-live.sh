@@ -51,8 +51,11 @@ for name in "$turin" "$app/Contents/MacOS/turin-video" dev.omacap.OmaCap; do
 done
 sudo killall tccd 2> /dev/null || true
 killall cfprefsd replayd 2> /dev/null || true
-# The Dock would lie over where the HUD must not show.
-defaults write com.apple.dock autohide -bool true
+# The Dock would lie over where the HUD must not show. The settings' daemon has just been ended.
+until [[ $(defaults read com.apple.dock autohide 2> /dev/null) == 1 ]]; do
+  defaults write com.apple.dock autohide -bool true
+  sleep 1
+done
 killall Dock || true
 
 xcrun clang++ -std=c++20 -fobjc-arc -mmacosx-version-min=15.0 -framework AppKit \

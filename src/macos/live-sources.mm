@@ -16,6 +16,9 @@ constexpr QSize largest(4096, 2304);
 // How long ScreenCaptureKit gets to notice that Turin has a window up, and how often it is asked.
 constexpr int askAgain = 30;
 constexpr int64_t askEvery = 100 * NSEC_PER_MSEC;
+// Pictures further apart than this are of a screen that was still, and one of those is no older
+// than this when it arrives. See drawnAt().
+constexpr double stillFor = .1, underway = .05;
 
 // `size` scaled down to what the encoder takes, with even sides.
 QSize encodable(QSizeF size) {
@@ -314,15 +317,20 @@ class LiveSources final : public CaptureSources, public std::enable_shared_from_
         const std::weak_ptr<MovieWriter> movie = writer;
         const std::weak_ptr<LiveSources> weak = weak_from_this();
         sink = [[TurinCaptureSink alloc] init];
+        __block CMTime previous = kCMTimeInvalid;
         sink.screen = ^(CMSampleBufferRef samples) {
           // A frame comes at every interval, but only a complete one is a new picture.
           NSArray *attached =
               (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(samples, false);
           CVPixelBufferRef picture = CMSampleBufferGetImageBuffer(samples);
-          if (picture && [attached.firstObject[SCStreamFrameInfoStatus] integerValue] ==
-                             SCFrameStatusComplete)
-              if (const auto to = movie.lock())
-                  to->showScreen(picture, CMSampleBufferGetPresentationTimeStamp(samples));
+          if (!picture || [attached.firstObject[SCStreamFrameInfoStatus] integerValue] !=
+                              SCFrameStatusComplete)
+              return;
+          const CMTime stamped = CMSampleBufferGetPresentationTimeStamp(samples);
+          const CMTime at = drawnAt(stamped, CMClockGetTime(CMClockGetHostTimeClock()), previous);
+          previous = stamped;
+          if (const auto to = movie.lock())
+              to->showScreen(picture, at);
         };
         sink.sound = ^(CMSampleBufferRef samples, BOOL microphone) {
           if (const auto to = movie.lock())
@@ -449,6 +457,17 @@ class LiveSources final : public CaptureSources, public std::enable_shared_from_
     bool stopped = false;
 };
 } // namespace
+
+// When something redraws that the recording leaves out, such as the time in Turin's own HUD,
+// ScreenCaptureKit starts a picture, holds it until one of the recorded things changes too, and
+// hands it over with the time it started: up to a second before what it shows, and before the
+// sound of it. After a still moment the arrival is therefore the better witness. While pictures
+// keep coming nothing is held, and on a busy Mac they arrive late with stamps that are right.
+CMTime drawnAt(CMTime stamped, CMTime arrived, CMTime previous) {
+    if (CMTIME_IS_VALID(previous) && CMTimeGetSeconds(CMTimeSubtract(stamped, previous)) <= stillFor)
+        return stamped;
+    return CMTimeMaximum(stamped, CMTimeSubtract(arrived, CMTimeMakeWithSeconds(underway, 90000)));
+}
 
 std::shared_ptr<CaptureSources> liveSources(dispatch_queue_t queue, const RecordRequest &request) {
     return std::make_shared<LiveSources>(queue, request);

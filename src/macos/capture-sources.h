@@ -24,6 +24,9 @@ class CaptureSources {
 
 // The screen, or a window, and devices that `request` names.
 std::shared_ptr<CaptureSources> liveSources(dispatch_queue_t queue, const RecordRequest &request);
+// When a picture that ScreenCaptureKit stamped `stamped`, and handed over at `arrived`, was drawn.
+// `previous` is the stamp of the one before it; invalid for the first.
+CMTime drawnAt(CMTime stamped, CMTime arrived, CMTime previous);
 // Moving pictures and tones of `request`'s size, for tests: nothing is captured and no device or
 // permission is asked for.
 std::shared_ptr<CaptureSources> syntheticSources(dispatch_queue_t queue, const RecordRequest &request);

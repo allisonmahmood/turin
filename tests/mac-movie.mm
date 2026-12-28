@@ -1,6 +1,6 @@
 // The movie a Mac recording is written to (src/macos/movie-writer.*), fed by hand and read back
 // with FFmpeg, as Turin's import does. Nothing is captured and no device is opened.
-#include "movie-writer.h"
+#include "capture-sources.h"
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -216,6 +216,18 @@ class MacMovie : public QObject {
         }
     }
     // A movie whose process dies opens all the same, up to its last fragment.
+    // As ScreenCaptureKit stamped and delivered them on a hosted Mac.
+    void heldPicturesShowWhenTheyArrive() {
+        const auto drawn = [](double stamped, double arrived, double previous) {
+            return CMTimeGetSeconds(drawnAt(hostTime(stamped), hostTime(arrived), hostTime(previous))) - epoch;
+        };
+        QVERIFY(std::abs(drawn(6.131, 6.469, 5.465) - 6.419) < .001);  // held since the HUD's tick
+        QVERIFY(std::abs(drawn(5.398, 5.391, 5.065) - 5.398) < .001);  // after a still moment, on time
+        QVERIFY(std::abs(drawn(10.531, 10.659, 10.498) - 10.531) < .001); // a busy Mac, late but right
+        const CMTime first = drawnAt(hostTime(1), hostTime(1.5), kCMTimeInvalid);
+        QVERIFY(std::abs(CMTimeGetSeconds(first) - epoch - 1.45) < .001);
+    }
+
     void unfinishedMovieOpens() {
         QTemporaryDir directory;
         const QString path = directory.filePath("movie.mov");
