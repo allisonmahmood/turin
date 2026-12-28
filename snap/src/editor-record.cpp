@@ -102,6 +102,9 @@ void CaptureEditor::paintModeSwitch(QPainter &painter) {
   if (!kPlatformRecord)
     return;
   const auto segments = modeSwitchRects();
+  // Not chosen between in the drawText() call: Xcode 16.4 leaves out a null check as it destroys
+  // a temporary picked from two literals there, and the picker crashed as it opened.
+  const std::array labels{QStringLiteral("Screenshot"), QStringLiteral("Record")};
   const ChromeTheme &theme = chromeTheme();
   const QRectF panel = segments[0].united(segments[1]).adjusted(-2, -2, 2, 2);
   painter.save();
@@ -128,9 +131,7 @@ void CaptureEditor::paintModeSwitch(QPainter &painter) {
       text.adjust(14, 0, 0, 0);
     }
     painter.setPen(active ? theme.accentText : theme.foreground);
-    painter.drawText(text, Qt::AlignCenter,
-                     index == 0 ? QStringLiteral("Screenshot")
-                                : QStringLiteral("Record"));
+    painter.drawText(text, Qt::AlignCenter, labels[index]);
   }
   painter.restore();
 }
