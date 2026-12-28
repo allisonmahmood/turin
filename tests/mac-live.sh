@@ -22,6 +22,12 @@ ditto dist/Turin.app "$app"
 # shows that turin-video records as Turin.
 user=$HOME/Library/Application\ Support/com.apple.TCC/TCC.db
 system=/Library/Application\ Support/com.apple.TCC/TCC.db
+if [[ ! -e $user ]]; then
+  # macOS 27 keeps it in a container of the permission service's, which has it open.
+  tccutil reset Microphone dev.omacap.OmaCap > /dev/null 2>&1 || true
+  user=$(sudo lsof -Fn -a -u "$(id -un)" -c tccd | sed -n 's/^n\(.*TCC\.db\)$/\1/p' | sed -n 1p)
+  [[ -n $user ]] || { echo "Can't find where this Mac keeps the user's permissions." >&2; exit 1; }
+fi
 tcc() { # As root, which may leave the user's database with files of its own.
   sudo sqlite3 "$1" "$2"
   sudo chown "$(id -un)" "$user"*
