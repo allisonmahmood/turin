@@ -98,7 +98,13 @@ class MacMovie : public QObject {
   private slots:
     // Two claps 3.7 seconds apart, seen and heard. Between them the screen stands still, the
     // microphone drops out, and its clock, which claims 44.1 kHz, runs a thousandth fast.
+    void everyTrackKeepsTime_data() {
+        QTest::addColumn<int>("packet");
+        QTest::newRow("small packets") << 512;
+        QTest::newRow("large packets") << 4096;
+    }
     void everyTrackKeepsTime() {
+        QFETCH(int, packet);
         QTemporaryDir directory;
         const QString path = directory.filePath("movie.mov");
         const QSize screenSize(1280, 720), cameraSize(640, 480);
@@ -118,10 +124,10 @@ class MacMovie : public QObject {
         constexpr double micRate = 44100, micReal = micRate * 1.001;
         double micAt = -.5, desktopAt = -.5;
         const auto hearUntil = [&](double until) {
-            for (; micAt < until; micAt += 512 / micReal) {
+            for (; micAt < until; micAt += packet / micReal) {
                 if (micAt > 2 && micAt < 2.6) // unplugged, nearly
                     continue;
-                CMSampleBufferRef samples = sound(micAt, 512, micRate, 1, micReal, clap);
+                CMSampleBufferRef samples = sound(micAt, packet, micRate, 1, micReal, clap);
                 dispatch_sync(queue, ^{ writer->hear(MovieWriter::Sound::Microphone, samples); });
                 CFRelease(samples);
             }
@@ -189,11 +195,12 @@ class MacMovie : public QObject {
             }
         }
         QCOMPARE(names, (QStringList{"Screen", "Camera", "Microphone", "Desktop"}));
+        // Between the claps the microphone's clock has gained three and a half milliseconds.
         for (const int track : {0, 1}) {
             const QList<double> heard = onsets(path, track);
             qInfo() << (track ? "desktop" : "microphone") << heard;
             QCOMPARE(heard.size(), 2);
-            QVERIFY(std::abs(heard[0] - 1) < .022 && std::abs(heard[1] - 4.7) < .022);
+            QVERIFY(std::abs(heard[0] - 1) < .008 && std::abs(heard[1] - 4.7) < .008); // a quarter of a picture
             const QList<int> shown = greys(path, track);
             // The last picture's packet may claim to last past the end, which the stream's own
             // length, checked above, is what Turin goes by.

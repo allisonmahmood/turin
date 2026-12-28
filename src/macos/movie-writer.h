@@ -16,9 +16,9 @@
 //  - A picture shows until the next one. The newest from before begin() opens the movie, and the
 //    last one lasts until end(), so a screen where nothing moves loses neither end. One that
 //    arrives late shows from the first moment still free, never not at all: nothing may follow it.
-//  - Sound is placed by its timestamps, to the sample. A gap becomes silence and an overlap is
-//    dropped once either passes what jitter explains, so a device whose clock runs off, or that
-//    pauses, can't take a track out of step with the others.
+//  - Sound is placed by its timestamps. A gap becomes silence and an overlap is dropped once either
+//    passes what jitter explains, and a device whose clock runs a little fast or slow is held in
+//    step a sample at a time, so no track leaves the others however long the movie.
 // The movie is written in fragments of a second or two, so one cut short by a crash opens too.
 //
 // Every call comes on `queue`, a serial one. The file is complete once finish() says so.

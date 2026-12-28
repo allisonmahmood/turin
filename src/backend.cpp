@@ -18,6 +18,7 @@
 #include <QStandardPaths>
 #include <QUrl>
 #include <QUuid>
+#include <QtConcurrent/QtConcurrentRun>
 #include <algorithm>
 #include <cstdio>
 #include <signal.h>
@@ -283,11 +284,27 @@ void Backend::newSession() {
     });
 }
 void Backend::snapshotWallpaper(const std::function<void(const QString &)> &done) {
+    const QString stem =
+        session + "/wallpaper-" + QUuid::createUuid().toString(QUuid::WithoutBraces) + ".";
+#ifdef Q_OS_MACOS
+    // On a thread of its own. The picture may be in a folder macOS guards, where the first look
+    // waits until the user has said whether Turin may, and neither a countdown nor quitting can
+    // wait for that: hence a pool nothing ever waits for.
+    static auto *const guarded = new QThreadPool;
+    QtConcurrent::run(guarded, [find = theme->wallpaperFinder(), stem] {
+        const QString path = find();
+        QImageReader reader(path);
+        const QString copy = stem + QString::fromLatin1(reader.format());
+        return !path.isEmpty() && reader.canRead() && QFile::copy(path, copy) ? copy : QString();
+    }).then(this, [this, done, asking = session](const QString &copy) {
+        if (!copy.isEmpty() && session == asking)
+            done(copy);
+    });
+    return;
+#endif
     const QString path = theme->wallpaper();
     if (path.isEmpty())
         return;
-    const QString stem =
-        session + "/wallpaper-" + QUuid::createUuid().toString(QUuid::WithoutBraces) + ".";
     // The file as it is, at once: re-encoding a 4K wallpaper held up the countdown for over a
     // second. Composition decodes no more of it than a 4K export needs.
     if (QImageReader reader(path); reader.canRead()) {

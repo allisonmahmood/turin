@@ -72,8 +72,9 @@ QString describe(NSError *error, CGWindowID window) {
     }
 }
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
-    if (self.ended)
-        self.ended(error);
+    // Read once: stopping clears it from another thread.
+    if (void (^ended)(NSError *) = self.ended)
+        ended(error);
 }
 - (void)captureOutput:(AVCaptureOutput *)output
     didOutputSampleBuffer:(CMSampleBufferRef)samples
@@ -106,12 +107,14 @@ class LiveSources final : public CaptureSources, public std::enable_shared_from_
         writer.reset();
         [stream stopCaptureWithCompletionHandler:nil];
         stream = nil;
+        if (looking)
+            dispatch_source_cancel(looking);
+        looking = nil;
         for (id observer in observers)
             [NSNotificationCenter.defaultCenter removeObserver:observer];
         observers = nil;
-        // Closing a camera takes a while, and the movie doesn't wait for it.
         if (AVCaptureSession *closing = std::exchange(session, nil))
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ [closing stopRunning]; });
+            dispatch_async(camera, ^{ [closing stopRunning]; });
     }
 
   private:
@@ -121,10 +124,12 @@ class LiveSources final : public CaptureSources, public std::enable_shared_from_
             return;
         if (device.isEmpty())
             return then();
+        // Kept until macOS answers, here and below: a recording cancelled meanwhile is over.
+        const auto self = shared_from_this();
         [AVCaptureDevice
             requestAccessForMediaType:kind
                     completionHandler:^(BOOL granted) {
-                      dispatch_async(queue, [self = shared_from_this(), granted, name, then] {
+                      dispatch_async(self->queue, [self, granted, name, then] {
                           if (self->stopped)
                               return;
                           if (granted)
@@ -145,12 +150,12 @@ class LiveSources final : public CaptureSources, public std::enable_shared_from_
 
     // Asks what there is to capture, up to `tries` times until Turin itself is listed.
     void find(int tries) {
+        const auto self = shared_from_this();
         [SCShareableContent
             getShareableContentExcludingDesktopWindows:NO
                                    onScreenWindowsOnly:NO
                                      completionHandler:^(SCShareableContent *content, NSError *error) {
-                                       dispatch_async(queue, [self = shared_from_this(), content, error,
-                                                              tries] {
+                                       dispatch_async(self->queue, [self, content, error, tries] {
                                            if (self->stopped)
                                                return;
                                            if (!content)
@@ -185,6 +190,7 @@ class LiveSources final : public CaptureSources, public std::enable_shared_from_
         configuration.colorSpaceName = kCGColorSpaceSRGB;
         configuration.ignoreShadowsSingleWindow = YES;
         configuration.showsCursor = NO;
+        const auto self = shared_from_this();
         [SCScreenshotManager
             captureSampleBufferWithFilter:filter
                             configuration:configuration
@@ -192,7 +198,7 @@ class LiveSources final : public CaptureSources, public std::enable_shared_from_
                           Edge edge;
                           if (CVPixelBufferRef seen = samples ? CMSampleBufferGetImageBuffer(samples) : nullptr)
                               edge = edgeOf(seen);
-                          dispatch_async(queue, [self = shared_from_this(), filter, size, edge] {
+                          dispatch_async(self->queue, [self, filter, size, edge] {
                               if (!self->stopped)
                                   self->capture(filter, size, CGRectNull, edge);
                           });
@@ -352,6 +358,16 @@ class LiveSources final : public CaptureSources, public std::enable_shared_from_
           if (const auto self = weak.lock())
               dispatch_async(self->queue, [self, failure, window] { self->end(describe(failure, window)); });
         }];
+        if (window) {
+            // A window that has gone may just send no more pictures.
+            looking = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+            dispatch_source_set_timer(looking, DISPATCH_TIME_NOW, NSEC_PER_SEC / 4, NSEC_PER_SEC / 20);
+            dispatch_source_set_event_handler(looking, ^{
+              if (const auto self = weak.lock(); self && !windowExists(window))
+                  self->end(describe(nil, window));
+            });
+            dispatch_resume(looking);
+        }
         if (!request.mic.isEmpty())
             watch(request.mic, "microphone");
         if (!request.camera.isEmpty())
@@ -394,8 +410,7 @@ class LiveSources final : public CaptureSources, public std::enable_shared_from_
         };
         watch(request.camera, "camera");
         observe(AVCaptureSessionRuntimeErrorNotification, session, "camera");
-        // Starting one takes up to a second, and the screen shouldn't wait for it.
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ [opened startRunning]; });
+        dispatch_async(camera, ^{ [opened startRunning]; });
     }
 
     // Ends the recording when the device goes: what was recorded up to then is kept.
@@ -426,7 +441,11 @@ class LiveSources final : public CaptureSources, public std::enable_shared_from_
     SCStream *stream = nil;
     id background = nil; // a CGColor, for as long as the stream may ask for it
     AVCaptureSession *session = nil;
+    // Opening and closing a camera each take up to a second, which nothing else waits for. In
+    // their order, so one closed while it opens doesn't stay on.
+    dispatch_queue_t camera = dispatch_queue_create("dev.omacap.camera", DISPATCH_QUEUE_SERIAL);
     NSArray *observers = nil;
+    dispatch_source_t looking = nil; // whether the window is still there
     bool stopped = false;
 };
 } // namespace

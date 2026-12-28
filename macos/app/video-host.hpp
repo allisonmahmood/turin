@@ -5,6 +5,7 @@
  *  that to the one running (src/video-main.cpp). */
 #pragma once
 
+#include <QDeadlineTimer>
 #include <QJsonObject>
 #include <QList>
 #include <QObject>
@@ -41,6 +42,9 @@ signals:
   void recordingChanged(bool recording);
 
 private:
+  /// Asks turin-video what the shortcut means now, for as long as one runs:
+  /// one that is starting listens only after a moment.
+  void ask(std::function<void()> pick, QDeadlineTimer patience);
   void hear(QProcess *program);
   void setRecording(bool recording);
 

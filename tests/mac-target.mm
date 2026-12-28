@@ -1,12 +1,15 @@
 // Something to record, for tests/mac-live.sh: a window over the whole screen that flashes white and
 // beeps at the same moment, about once a second, and a smaller one in front of it. Prints what a
 // recording request needs as one JSON line, then obeys a word per line on stdin:
-//   move cover uncover grow close menu quit
+//   move home cover uncover grow close menu quit
+// and works the mouse and keyboard as a person would:
+//   point X Y, click X Y (from the screen's top left), key CODE, or optionshift CODE
 #import <AVFoundation/AVFoundation.h>
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
 #include <cmath>
 #include <cstdio>
+#include <unistd.h>
 
 // One flat colour, or white during a flash. Flat, so that any other pixel is one too many.
 @interface Flat : NSView
@@ -32,6 +35,12 @@ static NSWindow *window(NSRect frame, NSWindowStyleMask style, NSString *title, 
     view.colour = colour;
     made.contentView = view;
     return made;
+}
+
+static void post(CGEventRef event) {
+    CGEventPost(kCGHIDEventTap, event);
+    CFRelease(event);
+    usleep(30000);
 }
 
 static NSColor *srgb(int red, int green, int blue) {
@@ -96,9 +105,10 @@ int main() {
         const CGRect bounds = CGDisplayBounds(display);
         const NSRect frame = target.frame;
         printf("{\"display\":%u,\"name\":\"%s\",\"width\":%.0f,\"height\":%.0f,\"scale\":%g,"
-               "\"window\":%ld,\"x\":%.0f,\"y\":%.0f,\"w\":%.0f,\"h\":%.0f}\n",
+               "\"events\":%s,\"window\":%ld,\"x\":%.0f,\"y\":%.0f,\"w\":%.0f,\"h\":%.0f}\n",
                display, screen.localizedName.UTF8String, bounds.size.width, bounds.size.height,
-               screen.backingScaleFactor, long(target.windowNumber), frame.origin.x,
+               screen.backingScaleFactor, CGPreflightPostEventAccess() ? "true" : "false",
+               long(target.windowNumber), frame.origin.x,
                bounds.size.height - NSMaxY(frame), frame.size.width, frame.size.height);
         fflush(stdout);
 
@@ -109,7 +119,29 @@ int main() {
               dispatch_async(dispatch_get_main_queue(), ^{
                 if ([word isEqualToString:@"move"])
                     [target setFrameOrigin:NSMakePoint(target.frame.origin.x + 220, target.frame.origin.y - 120)];
-                else if ([word isEqualToString:@"cover"]) {
+                else if ([word isEqualToString:@"home"])
+                    [target setFrame:frame display:YES];
+                else if ([word hasPrefix:@"point "] || [word hasPrefix:@"click "]) {
+                    NSArray<NSString *> *parts = [word componentsSeparatedByString:@" "];
+                    const CGPoint at = CGPointMake(parts[1].doubleValue, parts[2].doubleValue);
+                    const bool click = [word hasPrefix:@"click"];
+                    // Two moves: a window that has just come up hears nothing of a pointer at rest.
+                    for (const double nudge : {3., 0.})
+                        post(CGEventCreateMouseEvent(nullptr, kCGEventMouseMoved,
+                                                     CGPointMake(at.x + nudge, at.y), kCGMouseButtonLeft));
+                    if (click)
+                        for (const CGEventType type : {kCGEventLeftMouseDown, kCGEventLeftMouseUp})
+                            post(CGEventCreateMouseEvent(nullptr, type, at, kCGMouseButtonLeft));
+                } else if ([word hasPrefix:@"key "] || [word hasPrefix:@"optionshift "]) {
+                    const auto code = CGKeyCode([word componentsSeparatedByString:@" "][1].intValue);
+                    const bool chord = [word hasPrefix:@"option"];
+                    for (const bool down : {true, false}) {
+                        CGEventRef event = CGEventCreateKeyboardEvent(nullptr, code, down);
+                        if (chord)
+                            CGEventSetFlags(event, kCGEventFlagMaskAlternate | kCGEventFlagMaskShift);
+                        post(event);
+                    }
+                } else if ([word isEqualToString:@"cover"]) {
                     [cover setFrameOrigin:NSMakePoint(target.frame.origin.x + 120, target.frame.origin.y - 40)];
                     [cover orderFrontRegardless];
                 } else if ([word isEqualToString:@"uncover"])

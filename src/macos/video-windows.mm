@@ -57,6 +57,7 @@ void floatWindow(QWindow &shown, Float level) {
     window.level = level == Float::Card ? NSFloatingWindowLevel : NSScreenSaverWindowLevel;
     joinEverySpace(window);
     makeClear(window);
+    [window orderFrontRegardless]; // which an app that isn't active has to insist on
 }
 
 void takeKeyboard(QWindow &shown) {

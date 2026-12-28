@@ -2,7 +2,10 @@
 """Requests and verdicts for tests/mac-live.sh. Standard library only; needs ffmpeg on PATH.
 
 request TARGET.json screen|area|window MICS   prints a recording request (src/record-request.h)
-check DIRECTORY                               judges the movies mac-live.sh left there
+places TARGET.json                            prints a point of the target in the open, and one
+                                              under the cover, from the screen's top left
+check DIRECTORY X Y                           judges what mac-live.sh left there; X Y is the
+                                              covered point
 """
 
 import array
@@ -31,6 +34,14 @@ def request(target, kind, mics):
     if kind == "window":
         asked["window"] = shown["window"]
     print(json.dumps(asked))
+
+
+def places(target):
+    shown = json.loads(Path(target).read_text())
+    if not shown["events"]:
+        sys.exit("This Mac lets nobody work its mouse and keyboard.")
+    # The cover starts 120 points in and 40 below the target's bottom, and is 320 high.
+    print(shown["x"] + 50, shown["y"] + shown["h"] - 40, shown["x"] + 240, shown["y"] + shown["h"] - 60)
 
 
 def ffmpeg(*args):
@@ -107,7 +118,16 @@ def in_step(movie, seen, title):
     expect(max(off) - min(off) <= 0.04, f"{title} stays in step")
 
 
-def check(directory):
+def picture(path, crop=""):
+    """An image's size, and its pixels averaged down to 24 by 16."""
+    size = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=width,height", "-of",
+                           "csv=p=0", str(path)], check=True, stdout=subprocess.PIPE).stdout
+    raw = ffmpeg("-i", str(path), "-vf", f"{crop}scale=24:16:flags=area", "-f", "rawvideo",
+                 "-pix_fmt", "rgb24", "-")
+    return tuple(map(int, size.decode().strip().split(","))), pixels(raw)
+
+
+def check(directory, covered_x, covered_y):
     out = Path(directory)
     shown = json.loads((out / "target.json").read_text())
     native = lambda size: int(round(size * shown["scale"])) // 2 * 2
@@ -146,6 +166,19 @@ def check(directory):
     closed = Movie(out / "closed.mov")
     expect(1 < closed.length < 9, f"closing it ended its recording, which was kept: {closed.length:.1f} s")
 
+    spot = f"crop={native(20)}:{native(20)}:{native(float(covered_x) - 10)}:{native(float(covered_y) - 10)},"
+    seen = picture(out / "picker-screen.png", spot)[1]
+    expect(all(near(p, TARGET, 30) or near(p, WHITE, 40) for p in seen),
+           f"a covered window comes to the front in the picker: {seen[0]}")
+    size, seen = picture(out / "clicked.png")
+    expect(not any(near(p, COVER, 60) for p in seen) and any(near(p, TARGET, 30) or near(p, WHITE, 40) for p in seen),
+           f"a clicked window's screenshot has nothing of what covers it: {size}")
+    picked = Movie(out / "picked.mov")
+    expect((picked.width, picked.height) == (native(shown["w"]), native(shown["h"])),
+           f"a window clicked in the picker is recorded alone: {picked.width}x{picked.height}, {picked.length:.1f} s")
+    expect(not any(near(p, COVER, 40) for f in picked.frames(3, 24, 16) for p in pixels(f)),
+           "with nothing of what covers it")
+
     for movie in out.glob("*.mov"):
         ffmpeg("-y", "-i", str(movie), "-vf", "fps=1,scale=480:-2,tile=5x3", "-frames:v", "1",
                str(movie.with_suffix(".png")))
@@ -155,4 +188,4 @@ def check(directory):
 
 
 if __name__ == "__main__":
-    {"request": request, "check": check}[sys.argv[1]](*sys.argv[2:])
+    {"request": request, "places": places, "check": check}[sys.argv[1]](*sys.argv[2:])

@@ -47,6 +47,9 @@ void registerWindowRules(QObject *) {}
 // What makes it float comes once it is shown (showSurfaces()).
 void placeCard(QQuickWindow *window) {
     window->setFlags(Qt::Tool | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint);
+    // What Qt::WA_MacAlwaysShowToolWindow sets for a widget: AppKit hides an inactive app's
+    // tool windows otherwise, and Turin is seldom the active one.
+    window->setProperty("_q_macAlwaysShowToolWindow", true);
     QScreen *under = QGuiApplication::screenAt(QCursor::pos());
     placeInCorner(window, under ? under : QGuiApplication::primaryScreen());
 }

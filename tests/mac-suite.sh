@@ -44,10 +44,10 @@ for ((job = 0; job < jobs; job++)); do
   group "$job" offscreen ${groups[job]} &
   running+=($!)
 done
-group drawn cocoa "${drawn[@]}" &
-running+=($!)
 failed=0
 for process in "${running[@]}"; do wait "$process" || failed=1; done
+# By themselves: they judge single frames of a playing preview, which a busy Mac shows late.
+group drawn cocoa "${drawn[@]}" || failed=1
 grep -hE '^(PASS|FAIL|SKIP|QFATAL)|^   (Loc|Actual|Expected)|PREVIEW_EXPORT' tests/out/mac-{[0-9]*,drawn}.txt |
   grep -v 'initTestCase\|cleanupTestCase'
 if ((failed)); then

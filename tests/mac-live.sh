@@ -1,8 +1,8 @@
 #!/bin/bash
 # Records for real on a disposable GitHub-hosted Mac: the packaged Turin.app, started by macOS as a
 # user starts it and driven by its command line, with nothing but its own permissions. It checks the
-# files it leaves. What the picker, a real microphone or a camera do, only a person at a Mac can see
-# (docs/verifying.md).
+# files it leaves. Then it works the picker with the mouse and the keyboard. What a real microphone
+# or a camera do, only a person at a Mac can see (docs/verifying.md).
 # Usage: tests/mac-live.sh [OUTPUT]   after scripts/macos/package.sh
 set -euo pipefail
 if [[ ${RUNNER_ENVIRONMENT:-} != github-hosted || ${GITHUB_ACTIONS:-} != true ]]; then
@@ -46,7 +46,8 @@ cat "$out/target.json"
 open "$app"
 sleep 4
 mic=$(system_profiler SPAudioDataType -json 2> /dev/null | grep -c BlackHole || true)
-newest() { ls -t "$HOME/Movies/"turin-*.mov 2> /dev/null | head -1; }
+# The last recording; nothing when there is none yet.
+newest() { { ls -t "$HOME/Movies/"turin-*.mov 2> /dev/null || true; } | head -1; }
 # Records request $2 while running $3, ends it as the shortcut does unless $4 says it ends by
 # itself, and leaves the movie as $1.mov.
 record() {
@@ -77,4 +78,39 @@ record screen "$(request screen)" 'sleep 5'
 record area "$(request area)" 'sleep 4'
 record window "$(request window)" 'echo cover >&3; sleep 1.5; echo move >&3; sleep 1.5; echo menu >&3; sleep 2; echo grow >&3; sleep 2; echo uncover >&3; sleep 1'
 record closed "$(request window)" 'echo close >&3; sleep 3' itself
-python3 -I tests/mac-live-check.py check "$out"
+sleep 1
+screencapture -x "$out/card-screen.png" || true
+
+# The picker. A fresh target, since the last one closed, half under the cover.
+echo quit >&3
+sleep 1
+"$out/target" < "$out/words" > "$out/target.json" 2>> "$out/target.log" &
+exec 3> "$out/words"
+sleep 3
+echo cover >&3
+sleep 1
+read -r open_x open_y covered_x covered_y <<< "$(python3 -I tests/mac-live-check.py places "$out/target.json")"
+rm -f "$HOME/Pictures/Screenshots/"turin-*.png
+echo "optionshift 21" >&3 # ⌥⇧4
+sleep 3
+echo "point $open_x $open_y" >&3
+sleep 1.5
+screencapture -x "$out/picker-screen.png"
+echo "click $open_x $open_y" >&3
+sleep 3
+cp "$HOME/Pictures/Screenshots/"turin-*.png "$out/clicked.png"
+before=$(newest)
+echo "optionshift 23" >&3 # ⌥⇧5
+sleep 3
+echo "click $open_x $open_y" >&3
+sleep 1.5
+screencapture -x "$out/bar-screen.png"
+echo "key 36" >&3 # Return
+sleep 9
+screencapture -x "$out/hud-screen.png"
+echo "optionshift 23" >&3
+sleep 5
+cp "$(newest)" "$out/picked.mov"
+[[ $(newest) != "$before" ]] || { echo "FAIL: the picker recorded nothing" >&2; exit 1; }
+screencapture -x "$out/after-screen.png"
+python3 -I tests/mac-live-check.py check "$out" "$covered_x" "$covered_y"

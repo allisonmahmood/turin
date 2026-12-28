@@ -39,12 +39,12 @@ Theme::Theme(QObject *parent)
     apply();
 }
 
-QString Theme::wallpaper() const {
+std::function<QString()> Theme::wallpaperFinder() const {
 #ifdef Q_OS_MACOS
     if (!qEnvironmentVariableIsSet("OMACAP_THEME_ROOT"))
-        return currentWallpaperPath();
+        return currentWallpaperPath;
 #endif
-    return QFileInfo(root + "/background").canonicalFilePath();
+    return [root = root] { return QFileInfo(root + "/background").canonicalFilePath(); };
 }
 
 QFont Theme::font(int pixelSize, bool bold) const {

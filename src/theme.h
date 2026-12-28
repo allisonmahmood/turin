@@ -3,6 +3,7 @@
 #include <QColor>
 #include <QFont>
 #include <QObject>
+#include <functional>
 
 // Where the palette that follows the desktop's appearance is: Omarchy's theme, or on macOS the one
 // Turin.app keeps in step with light and dark (macos/ui/theme-bridge.mm).
@@ -71,8 +72,10 @@ class Theme : public QObject {
     QColor tooltipBorder() const { return chrome().tooltipBorder; }
     QColor toastBackground() const { return chrome().toastBackground; }
     QColor toastText() const { return chrome().toastText; }
-    // The current Omarchy wallpaper, the default video background.
-    QString wallpaper() const;
+    // The desktop's wallpaper, the default video background.
+    QString wallpaper() const { return wallpaperFinder()(); }
+    // The same, to be asked on any thread and after this has gone.
+    std::function<QString()> wallpaperFinder() const;
     // Omasnap's chrome faces: Adwaita Sans (Noto Sans fallback), and monospace for readouts.
     Q_INVOKABLE QFont font(int pixelSize, bool bold = false) const;
     Q_INVOKABLE QFont mono(int pixelSize, bool bold = false) const;

@@ -13,6 +13,7 @@
 #include <QDir>
 #include <QFutureWatcher>
 #include <QJsonDocument>
+#include <QTimer>
 #include <QtConcurrent/QtConcurrentRun>
 #include <QtLogging>
 
@@ -25,6 +26,10 @@ using namespace Qt::StringLiterals;
 namespace {
 /// A recording takes a moment to complete, and a long one a little longer.
 constexpr int kEndMs = 10000;
+/// How long turin-video may take to start listening, and how often it is
+/// asked meanwhile.
+constexpr int kStartMs = 15000;
+constexpr int kAskAgainMs = 100;
 } // namespace
 
 QString videoProgram() {
@@ -54,13 +59,24 @@ void VideoHost::recordKey(std::function<void()> pick) {
     return pick();
   }
   asking_ = true;
+  ask(std::move(pick), QDeadlineTimer(kStartMs));
+}
+
+void VideoHost::ask(std::function<void()> pick, QDeadlineTimer patience) {
   QtConcurrent::run([] {
     return askVideoOwner({{u"cmd"_s, u"record-key"_s}}, answerTimeoutMs);
-  }).then(this, [this, pick = std::move(pick)](const std::optional<QJsonObject> &reply) {
+  }).then(this, [this, pick = std::move(pick), patience](const std::optional<QJsonObject> &reply) {
+    if (!reply && !programs_.isEmpty() && !patience.hasExpired()) {
+      QTimer::singleShot(kAskAgainMs, this, [this, pick, patience] { ask(pick, patience); });
+      return;
+    }
     asking_ = false;
-    // It was on its way out: nothing of it is left to lose.
-    if (!reply || (*reply)[u"action"_s] == u"pick"_s)
+    // Without an answer or a program, it was on its way out: nothing of it
+    // is left to lose. One that runs and says nothing is stuck.
+    if (reply ? (*reply)[u"action"_s] == u"pick"_s : programs_.isEmpty())
       pick();
+    else if (!reply)
+      sendCaptureNotification(u"Turin's recorder is not answering. Quit Turin and open it again."_s);
   });
 }
 

@@ -81,6 +81,8 @@ int main(int argc, char **argv) {
   // --help and --version exit here.
   if (launch.video.isEmpty())
     parser.process(application);
+  else
+    parser.parse({application.arguments().constFirst()});
   if (!loadCaptureFonts()) {
     qCritical("Could not load the bundled fonts");
     return 1;

@@ -16,6 +16,10 @@ constexpr CMTimeScale pictureScale = 90000;
 // How far a sound buffer's timestamp may stray from where the one before it ended before that
 // counts as a gap or an overlap. A device's timestamps jitter by a few milliseconds.
 constexpr qint64 jitter = qint64(soundRate * .02);
+// A device's clock runs a little fast or slow of the host's. Once the sound has strayed this far
+// on average, each buffer is stretched or squeezed by up to this share until it is back: a change
+// of pitch nobody hears, and more than any device needs.
+constexpr double straying = soundRate * .001, stretch = .003;
 // A picture still for this long is repeated, from this far back: the real next one is stamped
 // when it was drawn, a little before it arrives.
 constexpr double stillAfter = 1, repeatFrom = .25;
@@ -120,6 +124,22 @@ struct PictureTrack {
     }
 };
 
+// `count` frames of `data` drawn out, or in, to `wanted`.
+std::vector<int16_t> stretched(const int16_t *data, qint64 count, qint64 wanted, int channels) {
+    std::vector<int16_t> frames(size_t(wanted) * size_t(channels));
+    const double step = double(count - 1) / double(std::max<qint64>(wanted - 1, 1));
+    for (qint64 i = 0; i < wanted; i++) {
+        const double at = double(i) * step;
+        const qint64 from = std::min(qint64(at), count - 2);
+        for (int channel = 0; channel < channels; channel++) {
+            const int16_t *pair = data + from * channels + channel;
+            frames[size_t(i * channels + channel)] =
+                int16_t(std::lround(pair[0] + (pair[channels] - pair[0]) * (at - double(from))));
+        }
+    }
+    return frames;
+}
+
 // A track of sound at 48 kHz, one or two channels.
 struct SoundTrack {
     AVAssetWriterInput *input = nil;
@@ -127,8 +147,12 @@ struct SoundTrack {
     AVAudioConverter *converter = nil;
     // Samples written or waiting, from the movie's start.
     qint64 length = 0;
+    // How far the timestamps have lately been ahead of `length`, in samples.
+    double ahead = 0;
     // The movie's length in samples, once it has an end.
     std::optional<qint64> limit;
+    // How far into the movie the device has been heard, by its timestamps.
+    qint64 through = 0;
     std::deque<Held<CMSampleBufferRef>> waiting;
     bool heard = false;
 
@@ -230,17 +254,35 @@ struct SoundTrack {
     // Places `converted`, whose first sample was heard `at` seconds into the movie.
     void place(AVAudioPCMBuffer *converted, double at) {
         const int16_t *data = converted.int16ChannelData[0];
+        const int channels = int(format.channelCount);
         qint64 count = converted.frameLength;
-        const qint64 off = std::llround(at * soundRate) - length;
+        const qint64 from = std::llround(at * soundRate);
+        through = std::max(through, from + count);
+        // Heard after the end: not in the movie, even where a drifting track has room left.
+        if (limit)
+            count = std::clamp<qint64>(*limit - from, 0, count);
+        if (count == 0)
+            return;
+        const qint64 off = from - length;
         // The first samples go exactly where they belong, and so do those after a real gap.
-        if (off > 0 && (length == 0 || off > jitter))
-            add(nullptr, off);
-        else if (off < 0 && (length == 0 || off < -jitter)) {
-            const qint64 skipped = std::min(-off, count);
-            data += skipped * format.channelCount;
-            count -= skipped;
+        if (length == 0 || std::abs(off) > jitter) {
+            ahead = 0;
+            if (off > 0) {
+                add(nullptr, off);
+            } else {
+                const qint64 skipped = std::min(-off, count);
+                data += skipped * channels;
+                count -= skipped;
+            }
+            return add(data, count);
         }
-        add(data, count);
+        ahead += (double(off) - ahead) * .1;
+        const double most = std::max(1., double(count) * stretch);
+        const qint64 change = std::llround(std::clamp(ahead, -most, most));
+        if (std::abs(ahead) < straying || count < 2 || count + change < 2)
+            return add(data, count);
+        add(stretched(data, count, count + change, channels).data(), count + change);
+        ahead -= double(change);
     }
 
     void pump() {
@@ -311,15 +353,17 @@ struct MovieWriter::State : std::enable_shared_from_this<MovieWriter::State> {
                            });
             return;
         }
+        // The movie is closed with what it has all the same, and the user told.
+        const QString late = waiting ? QStringLiteral("this Mac couldn't write its end fast enough") : QString();
         if (!writing())
             return done(writer.error ? describe(writer.error) : QStringLiteral("nothing was written"));
         [writer endSessionAtSourceTime:length];
         eachPicture([](PictureTrack &track) { [track.input markAsFinished]; });
         eachSound([](SoundTrack &track) { [track.input markAsFinished]; });
-        [writer finishWritingWithCompletionHandler:[self = shared_from_this(),
+        [writer finishWritingWithCompletionHandler:[self = shared_from_this(), late,
                                                     done = std::move(done)] {
-            dispatch_async(self->queue, [self, done] {
-                done(self->writer.status == AVAssetWriterStatusCompleted ? QString()
+            dispatch_async(self->queue, [self, late, done] {
+                done(self->writer.status == AVAssetWriterStatusCompleted ? late
                                                                          : describe(self->writer.error));
             });
         }];
@@ -442,7 +486,7 @@ void MovieWriter::end(CMTime at) {
 
 bool MovieWriter::settled() const {
     bool all = true;
-    state->eachSound([&](SoundTrack &track) { all &= track.limit && track.length >= *track.limit; });
+    state->eachSound([&](SoundTrack &track) { all &= track.limit && track.through >= *track.limit; });
     return all;
 }
 
