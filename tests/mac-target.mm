@@ -137,8 +137,9 @@ int main() {
                     const bool chord = [word hasPrefix:@"option"];
                     for (const bool down : {true, false}) {
                         CGEventRef event = CGEventCreateKeyboardEvent(nullptr, code, down);
-                        if (chord)
-                            CGEventSetFlags(event, kCGEventFlagMaskAlternate | kCGEventFlagMaskShift);
+                        // Said for a plain key too: it would come with the last chord's.
+                        CGEventSetFlags(event, chord ? kCGEventFlagMaskAlternate | kCGEventFlagMaskShift
+                                                     : CGEventFlags(0));
                         post(event);
                     }
                 } else if ([word isEqualToString:@"cover"]) {

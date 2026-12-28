@@ -132,7 +132,7 @@ sleep 9
 screencapture -x "$out/hud-screen.png"
 echo "optionshift 23" >&3
 sleep 5
-cp "$(newest)" "$out/picked.mov"
-[[ $(newest) != "$before" ]] || { echo "FAIL: the picker recorded nothing" >&2; exit 1; }
 screencapture -x "$out/after-screen.png"
+[[ $(newest) != "$before" ]] || { echo "FAIL: the picker recorded nothing" >&2; exit 1; }
+cp "$(newest)" "$out/picked.mov"
 python3 -I tests/mac-live-check.py check "$out" "$covered_x" "$covered_y" "$mic"
