@@ -2235,6 +2235,13 @@ int main(int argc, char **argv) {
     QApplication app(argc, argv);
     app.setApplicationName("turin-tests");
     app.setOrganizationName("Turin");
+#ifdef Q_OS_MACOS
+    // A Mac keeps an account's preferences wherever HOME points: these stay with the tests' state,
+    // as Turin's do with Turin's.
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope,
+                       qEnvironmentVariable("OMACAP_STATE_DIR", QDir::tempPath()));
+#endif
     if (app.arguments().contains("--export"))
         return exportRecording(app.arguments().last());
     QQuickStyle::setStyle("Basic");
