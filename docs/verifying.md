@@ -62,6 +62,7 @@ Open the matching disk image in `dist/` for the live checks below. For an edit t
 | --- | --- |
 | `scripts/macos/build.sh` | `Turin.app` and `turin-mac-tests` build into `build-macos/` for arm64 and macOS 15, and the tests pass (`ctest` fails if it finds none). Qt comes from `$OMACAP_QT_DIR`, `$CMAKE_PREFIX_PATH`, or the newest `~/omacap-deps/Qt/*/macos`. |
 | `scripts/macos/package.sh` | The same, then `dist/Turin.app`: Qt deployed, unused plugins (TLS, network information, SQL) removed, the Cocoa platform plugin present, thinned to arm64, signed inside-out, passed through `verify-bundle.sh`. It carries `turin-video` and the FFmpeg that `ffmpeg.sh` builds once into `build-macos/ffmpeg`. Then the disk image, made in scratch space and mounted to check its copy keeps the signature; only then does it move to `dist/Turin-VERSION-arm64.dmg` with its `.sha256`. Prints both sizes and the image's SHA-256. `--no-build` packages the existing build. |
+| `scripts/macos/crashes.py` | Nothing by itself: prints where Turin crashed on this Mac, from the reports macOS keeps. The macOS workflow runs it when a step fails. |
 | `scripts/macos/verify-bundle.sh APP` | The six checks below, on any `Turin.app`. Exits 1 if one fails. |
 
 `verify-bundle.sh` checks that:

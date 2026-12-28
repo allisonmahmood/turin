@@ -54,13 +54,18 @@ jobs:
         with:
           path: build-macos/ffmpeg
           key: ffmpeg-${{ hashFiles('scripts/macos/ffmpeg.sh') }}
-      - name: Build, test, package and verify
+      - name: Build, package and verify
         # The runner has no signing identity, so the app is signed ad hoc.
-        run: ./scripts/macos/package.sh
+        run: ./scripts/macos/package.sh --no-test
       - name: Save the development DMG before exercising update signing
         id: development
         run: mkdir development && cp dist/Turin-*.dmg* development/
+      # Each step below runs whatever became of the others: a hosted Mac may be hours away.
+      - name: Test
+        if: ${{ !cancelled() && steps.development.outcome == 'success' }}
+        run: ./scripts/macos/build.sh
       - name: Run the video suite
+        if: ${{ !cancelled() && steps.development.outcome == 'success' }}
         # Homebrew's FFmpeg makes the fixtures alone: Turin's own has no x264.
         run: brew install --quiet ffmpeg && ./tests/mac-suite.sh
       - name: Record this Mac's screen with the packaged app
@@ -89,3 +94,6 @@ jobs:
           path: |
             development/Turin-*-arm64.dmg
             development/Turin-*-arm64.dmg.sha256
+      - name: Show what crashed
+        if: ${{ failure() }}
+        run: python3 -I scripts/macos/crashes.py
