@@ -57,6 +57,10 @@ o.bind("ALT + SHIFT + PRINT", "Turin record", "turin --record")
 
 Each key toggles. The screenshot key closes an open picker, and the record key stops a recording. Keep "Turin" and "record" in the record binding's description so the countdown can show the stop shortcut.
 
+### From a terminal on Mac
+
+`/Applications/Turin.app/Contents/MacOS/Turin` takes the same commands as `turin` on Omarchy and hands them to the running app: `--record` opens the recorder or stops a recording, and a path opens that image or video.
+
 ### Build from source
 
 On x86_64 Omarchy, install Arch’s `base-devel` and `git`, then run the following commands.
