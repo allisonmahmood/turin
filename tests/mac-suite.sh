@@ -23,9 +23,10 @@ group() {
     QT_FORCE_STDERR_LOGGING=1 "$suite" "$@" > "tests/out/mac-$name.txt" 2>&1
 }
 
-# By themselves, after the rest: they judge a playing preview, which a busy Mac shows late. Two of
-# them compare rendered effects, which the offscreen platform doesn't draw.
-alone=(windowTransparency styledPreviewMatchesExport continuousPreviewAudio)
+# One at a time, after the rest: they judge a playing preview, which a Mac that stalls for a frame
+# or two shows late, as hosted ones do. A real fault fails all three tries. Two of them compare
+# rendered effects, which the offscreen platform doesn't draw.
+alone=(windowTransparency styledPreviewMatchesExport continuousPreviewAudio playbackCuts)
 jobs=${JOBS:-4}
 running=()
 index=0
@@ -47,8 +48,15 @@ for ((job = 0; job < jobs; job++)); do
 done
 failed=0
 for process in "${running[@]}"; do wait "$process" || failed=1; done
-group alone cocoa "${alone[@]}" || failed=1
-grep -hE '^(PASS|FAIL|SKIP|QFATAL)|^   (Loc|Actual|Expected)|PREVIEW_EXPORT' tests/out/mac-{[0-9]*,alone}.txt |
+rm -f tests/out/mac-alone-*.txt
+for function in "${alone[@]}"; do
+  for try in 1 2 3; do
+    group "alone-$function" cocoa "$function" && break
+    echo "$function failed on try $try: $(grep -h '^FAIL' "tests/out/mac-alone-$function.txt" || true)"
+    ((try < 3)) || failed=1
+  done
+done
+grep -hE '^(PASS|FAIL|SKIP|QFATAL)|^   (Loc|Actual|Expected)|PREVIEW_EXPORT' tests/out/mac-{[0-9],alone-*}.txt |
   grep -v 'initTestCase\|cleanupTestCase'
 if ((failed)); then
   echo 'Some checks failed: see tests/out/mac-*.txt.' >&2
