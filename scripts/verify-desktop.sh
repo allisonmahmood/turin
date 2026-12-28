@@ -64,7 +64,8 @@ step "Recording through the real portal, in a nested Hyprland"
 "$repo/scripts/nested-portal.sh" start "$state" >/dev/null
 instance=$(sed -n 's/^HYPRLAND_INSTANCE_SIGNATURE=//p' "$state/env")
 # The recording needs something that keeps drawing, or no frames arrive.
-terminal=$(command -v foot alacritty kitty ghostty | head -1)
+# `sed` reads every name: `head` would close the pipe early, which pipefail counts as a failure.
+terminal=$(command -v foot alacritty kitty ghostty | sed -n 1p)
 [[ -n $terminal ]] || { echo "No terminal found to draw in the nested Hyprland." >&2; exit 1; }
 HYPRLAND_INSTANCE_SIGNATURE=$instance hyprctl dispatch \
   "hl.dsp.exec_cmd(\"$terminal -e sh -c 'while :; do date +%N; sleep 0.05; done'\")" >/dev/null
