@@ -23,14 +23,15 @@ group() {
     QT_FORCE_STDERR_LOGGING=1 "$suite" "$@" > "tests/out/mac-$name.txt" 2>&1
 }
 
-# These compare rendered effects, which the offscreen platform doesn't draw.
-drawn=(windowTransparency styledPreviewMatchesExport)
+# By themselves, after the rest: they judge a playing preview, which a busy Mac shows late. Two of
+# them compare rendered effects, which the offscreen platform doesn't draw.
+alone=(windowTransparency styledPreviewMatchesExport continuousPreviewAudio)
 jobs=${JOBS:-4}
 running=()
 index=0
 for ((job = 0; job < jobs; job++)); do groups[job]=; done
 while IFS= read -r function; do
-  if [[ " ${drawn[*]} " != *" $function "* ]]; then
+  if [[ " ${alone[*]} " != *" $function "* ]]; then
     groups[index % jobs]+=" $function"
     index=$((index + 1))
   fi
@@ -46,9 +47,8 @@ for ((job = 0; job < jobs; job++)); do
 done
 failed=0
 for process in "${running[@]}"; do wait "$process" || failed=1; done
-# By themselves: they judge single frames of a playing preview, which a busy Mac shows late.
-group drawn cocoa "${drawn[@]}" || failed=1
-grep -hE '^(PASS|FAIL|SKIP|QFATAL)|^   (Loc|Actual|Expected)|PREVIEW_EXPORT' tests/out/mac-{[0-9]*,drawn}.txt |
+group alone cocoa "${alone[@]}" || failed=1
+grep -hE '^(PASS|FAIL|SKIP|QFATAL)|^   (Loc|Actual|Expected)|PREVIEW_EXPORT' tests/out/mac-{[0-9]*,alone}.txt |
   grep -v 'initTestCase\|cleanupTestCase'
 if ((failed)); then
   echo 'Some checks failed: see tests/out/mac-*.txt.' >&2
