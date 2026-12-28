@@ -57,7 +57,7 @@ int main() {
         [back orderFrontRegardless];
         const auto titled = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                             NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable;
-        NSWindow *target = window(NSMakeRect(160, 320, 480, 300), titled, @"Turin target", srgb(30, 160, 60));
+        __block NSWindow *target = window(NSMakeRect(160, 320, 480, 300), titled, @"Turin target", srgb(30, 160, 60));
         [target orderFrontRegardless];
         NSWindow *cover = window(NSMakeRect(360, 260, 420, 320), titled, @"Turin cover", srgb(200, 40, 40));
         [NSApp activate];
@@ -93,7 +93,7 @@ int main() {
                                                 dispatch_after(
                                                     dispatch_time(DISPATCH_TIME_NOW, int64_t(when * NSEC_PER_SEC)),
                                                     dispatch_get_main_queue(), ^{
-                                                      for (NSWindow *shown in @[ back, target ]) {
+                                                      for (NSWindow *shown in target ? @[ back, target ] : @[ back ]) {
                                                           ((Flat *)shown.contentView).lit = when < .3;
                                                           [shown.contentView setNeedsDisplay:YES];
                                                           [shown.contentView displayIfNeeded];
@@ -148,8 +148,10 @@ int main() {
                     [cover orderOut:nil];
                 else if ([word isEqualToString:@"grow"])
                     [target setContentSize:NSMakeSize(720, 420)];
-                else if ([word isEqualToString:@"close"])
+                else if ([word isEqualToString:@"close"]) {
                     [target close];
+                    target = nil; // gone, not just hidden
+                }
                 else if ([word isEqualToString:@"menu"]) {
                     NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
                     for (int i = 0; i < 6; i++)
