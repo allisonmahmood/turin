@@ -1,6 +1,7 @@
 // Finds the person in a camera frame with Apple's Vision framework, which comes with macOS and runs
 // on the Neural Engine. See background-blur.h.
 #include "background-blur.h"
+#include <mutex>
 #include <stdexcept>
 #import <CoreVideo/CoreVideo.h>
 #import <Vision/Vision.h>
@@ -25,9 +26,15 @@ BackgroundBlur::Person BackgroundBlur::find(Model &, const QImage &frame) {
         request.qualityLevel = VNGeneratePersonSegmentationRequestQualityLevelBalanced;
         request.outputPixelFormat = kCVPixelFormatType_OneComponent8;
         NSError *error = nil;
-        const bool found = [[[VNImageRequestHandler alloc] initWithCGImage:image options:@{}]
-            performRequests:@[ request ]
-                      error:&error];
+        VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
+        const bool found = [&] {
+            // Vision sets its model up on first use, and requests from several threads at once
+            // crash in there (macOS 27.2). One at a time in this process, then: the Neural Engine
+            // runs them in turn all the same.
+            static std::mutex asking;
+            const std::scoped_lock lock(asking);
+            return [handler performRequests:@[ request ] error:&error];
+        }();
         CGImageRelease(image);
         CGDataProviderRelease(pixels);
         CGColorSpaceRelease(space);
