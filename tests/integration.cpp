@@ -307,7 +307,6 @@ class Integration : public QObject {
         b.discard();
     }
     void presentation() {
-        QSettings().setValue("editor/window", false); // where a Mac's editor doesn't start
         Studio s;
         auto &b = s.backend;
         QVERIFY(s.stage.load());

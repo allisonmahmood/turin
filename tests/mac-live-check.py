@@ -2,8 +2,9 @@
 """Requests and verdicts for tests/mac-live.sh. Standard library only; needs ffmpeg on PATH.
 
 request TARGET.json screen|area|window MICS   prints a recording request (src/record-request.h)
-places TARGET.json                            prints a point of the target in the open, and one
-                                              under the cover, from the screen's top left
+places TARGET.json                            prints a point of the target in the open, one under
+                                              the cover, and Edit on the card, from the screen's
+                                              top left
 check DIRECTORY X Y MICS                      judges what mac-live.sh left there; X Y is the
                                               covered point, MICS as for the requests
 """
@@ -41,7 +42,8 @@ def places(target):
     if not shown["events"]:
         sys.exit("This Mac lets nobody work its mouse and keyboard.")
     # The cover starts 120 points in and 40 below the target's bottom, and is 320 high.
-    print(shown["x"] + 50, shown["y"] + shown["h"] - 40, shown["x"] + 240, shown["y"] + shown["h"] - 60)
+    print(shown["x"] + 50, shown["y"] + shown["h"] - 40, shown["x"] + 240, shown["y"] + shown["h"] - 60,
+          shown["width"] - 114, shown["height"] - 82)
 
 
 def ffmpeg(*args):
@@ -188,6 +190,12 @@ def check(directory, covered_x, covered_y, mics):
            f"a window clicked in the picker is recorded alone: {picked.width}x{picked.height}, {picked.length:.1f} s")
     expect(not any(near(p, COVER, 40) for f in picked.frames(3, 24, 16) for p in pixels(f)),
            "with nothing of what covers it")
+
+    # The desktop at the screen's left edge: dimmed under the editor, itself again without it.
+    edge = f"crop={native(8)}:{native(60)}:0:{native(high / 2)},"
+    bare = lambda name: all(near(p, BACK) or near(p, WHITE, 8) for p in picture(out / f"{name}-screen.png", edge)[1])
+    expect(bare("after") and not bare("editor"), "Edit on the card opens the editor over the dimmed desktop")
+    expect(bare("escaped"), "Escape closes it, whichever app is in front")
 
     for movie in out.glob("*.mov"):
         ffmpeg("-y", "-i", str(movie), "-vf", "fps=1,scale=480:-2,tile=5x3", "-frames:v", "1",
