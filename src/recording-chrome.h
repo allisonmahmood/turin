@@ -59,7 +59,7 @@ class RecordingChrome : public QObject {
     std::vector<std::unique_ptr<ChromeSurface>> surfaces;
     ChromeSurface *countdown = nullptr, *hud = nullptr;
     QElapsedTimer elapsed;
-    QTimer tick;
+    QTimer tick, pulse; // the HUD's clock; on macOS, what keeps pictures coming
 };
 
 // CLOCK_MONOTONIC in nanoseconds: the clock Hyprland stamps captured frames with.

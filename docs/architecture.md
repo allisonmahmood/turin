@@ -36,7 +36,7 @@ own is in [`src/macos/`](../src/macos/).
   the countdown until the stop, on every track. The newest picture from before
   opens it, and the last one is held until its end, because a still screen
   sends none. ScreenCaptureKit holds a picture back until the screen is next
-  drawn, so the HUD draws 30 times a second. Sound is placed by its
+  drawn, so Turin draws one point of it 30 times a second. Sound is placed by its
   timestamps: gaps become silence, overlaps go, and a device whose clock runs
   off is held within a few milliseconds.
 - **The file** is a QuickTime movie with named tracks, written in fragments, so

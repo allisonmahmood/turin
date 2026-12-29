@@ -217,13 +217,20 @@ RecordingChrome::RecordingChrome(const RecordRequest &request, const QString &st
                             paintCountdown(painter, bounds);
                     });
 #ifdef Q_OS_MACOS
-    // ScreenCaptureKit can hold a picture back until something on the screen is drawn again, then
-    // stamps it with the time it began to: up to a second off what it shows, and off the sound.
-    // The HUD, which it leaves out, therefore draws all the time.
-    tick.setInterval(33);
-#else
-    tick.setInterval(1000);
+    // ScreenCaptureKit can hold a picture back until something on the recorded screen is drawn
+    // again, then stamps it with the time it began to: up to a second off what it shows, and off
+    // the sound. So one point of it, left out of the recording as all of Turin is, is drawn all
+    // the time. Only a point: macOS 15 changes what is under it a picture before the rest.
+    if (recorded) {
+        auto *const point = add(recorded, QRect(recorded->geometry().topLeft(), QSize(1, 1)), false,
+                                [](QPainter &painter, const QRect &bounds) {
+                                    painter.fillRect(bounds, QColor(0, 0, 0, 1));
+                                });
+        connect(&pulse, &QTimer::timeout, point, qOverload<>(&QWidget::update));
+        pulse.setInterval(33);
+    }
 #endif
+    tick.setInterval(1000);
     connect(&tick, &QTimer::timeout, this, [this] {
         if (hud)
             hud->update();
@@ -295,12 +302,16 @@ void RecordingChrome::startClock() {
         countdown->hide();
     elapsed.start();
     tick.start();
+#ifdef Q_OS_MACOS
+    pulse.start();
+#endif
     if (hud)
         hud->update();
 }
 
 void RecordingChrome::hide() {
     tick.stop();
+    pulse.stop();
     for (auto &surface : surfaces)
         surface->hide();
 }

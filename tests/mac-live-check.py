@@ -137,7 +137,9 @@ def check(directory, covered_x, covered_y, mics):
            f"the whole screen at its own size: {screen.width}x{screen.height}")
     sounds = ["Microphone", "Desktop"] if int(mics) else ["Desktop"]
     expect(set(screen.names) == {"Screen", *sounds}, f"named tracks: {screen.names}")
-    seen = flashes(screen.frames(60, 1, 1, "crop=iw/8:ih/8:0:ih*6/8,"), 60)
+    # Not one whose sound may lie outside the movie.
+    seen = [(at, length) for at, length in flashes(screen.frames(60, 1, 1, "crop=iw/8:ih/8:0:ih*6/8,"), 60)
+            if 0.3 < at < screen.length - 0.5]
     expect(len(seen) >= 3 and max(length for _, length in seen) <= 0.3,
            f"flashes as short as they were: {[(round(at, 2), round(length, 2)) for at, length in seen]}")
     for title in sounds:
@@ -149,6 +151,11 @@ def check(directory, covered_x, covered_y, mics):
     crop = f"crop={native(300)}:{native(60)}:{native(wide / 2 - 150)}:{native(high - 74)},"
     strange = {p for f in screen.frames(4, 60, 12, crop) for p in pixels(f) if not (near(p, BACK, 24) or near(p, WHITE, 40))}
     expect(not strange, f"no Turin pixel where its HUD is: {sorted(strange)[:4]}")
+    under, beside = (
+        [pixels(f)[0] for f in screen.frames(60, 1, 1, f"crop={native(w)}:{native(24)}:{native(wide / 2 + x)}:{native(high - 58)},")]
+        for x, w in ((-50, 100), (-130, 60)))
+    torn = [round(i / 60, 2) for i, (a, b) in enumerate(zip(under, beside)) if not near(a, b, 40)]
+    expect(not torn, f"what is under the HUD changes with the rest: {torn}")
 
     area = Movie(out / "area.mov")
     expect((area.width, area.height) == (native(301), native(201)), f"the area alone: {area.width}x{area.height}")
