@@ -111,7 +111,6 @@ class Backend : public QObject {
     void chooseColor();
     void exportVideo(bool gif, int width, int fps, int quality);
     Q_INVOKABLE void cancelExport();
-    Q_INVOKABLE void revealExport();
     Q_INVOKABLE void openExport();
     // Ends the session and removes it. The recording it edits stays.
     Q_INVOKABLE void discard();

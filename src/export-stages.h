@@ -78,7 +78,7 @@ template <typename T> class Channel {
     std::exception_ptr error;
 };
 
-// An FFmpeg run. What it complains about goes to memory, not to a pipe: nobody reads that
+// An FFmpeg run. What it complains about goes to a private file, not to a pipe: nobody reads that
 // before the end, and over a damaged recording FFmpeg says enough to fill a pipe, where it
 // would wait for good.
 class Ffmpeg {
@@ -127,7 +127,7 @@ class FrameSource {
     void read(int fd, qsizetype frameBytes, const Prepare &prepare);
     Ffmpeg ffmpeg;
     Channel<DecodedFrame> frames{8};
-    std::jthread reader;
+    std::thread reader;
 };
 
 // FFmpeg encoding frames of `frameBytes` each, taken from pipe:0.
@@ -151,5 +151,5 @@ class FrameSink {
     Channel<QByteArray> frames{3}; // empty for the last one again
     std::mutex spareMutex;
     QList<QByteArray> spares;
-    std::jthread writer;
+    std::thread writer;
 };

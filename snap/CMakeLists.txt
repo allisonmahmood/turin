@@ -75,6 +75,8 @@ set(OMASNAP_PLATFORM_SOURCES
   src/platform/macos/clipboard-macos.mm
   src/platform/macos/host-hooks.hpp
   src/platform/macos/host-hooks.mm
+  src/platform/macos/hotkey-config.cpp
+  src/platform/macos/hotkey-config.hpp
   src/platform/macos/inactive-hover.hpp
   src/platform/macos/inactive-hover.mm
   src/platform/macos/ocr-macos.mm
@@ -82,6 +84,8 @@ set(OMASNAP_PLATFORM_SOURCES
   src/platform/macos/paths-macos.mm
   src/platform/macos/pin-host-macos.mm
   src/platform/macos/platform-traits.hpp
+  src/platform/macos/record-devices.mm
+  src/platform/macos/recording-state-macos.cpp
   src/platform/macos/screen-permission.hpp
   src/platform/macos/screen-permission.mm
   src/platform/macos/stubs-macos.cpp
@@ -91,6 +95,7 @@ set(OMASNAP_PLATFORM_LIBS
   Qt6::Network
   libdeflate::libdeflate_static
   "-framework AppKit"
+  "-framework AVFoundation"
   "-framework Carbon"
   "-framework CoreGraphics"
   "-framework ImageIO"
@@ -318,6 +323,8 @@ qt_add_executable(turin-mac-tests
   tests/pin-layout-smoke.hpp
   tests/png-smoke.cpp
   tests/png-smoke.hpp
+  tests/record-smoke.cpp
+  tests/record-smoke.hpp
   tests/stitch-smoke.cpp
   tests/stitch-smoke.hpp
   tests/stroke-smoothing-smoke.cpp

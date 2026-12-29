@@ -4,6 +4,7 @@
 #include "platform-traits.hpp"
 
 #include <QDir>
+#include <QFileInfo>
 #include <QSettings>
 
 OutputConfig loadOutputConfig(const QString &filePath) {
@@ -94,6 +95,17 @@ bool loadEditorWindowBackdropOpaque(const QString &filePath) {
              .toString()
              .trimmed()
              .toLower() != QStringLiteral("translucent");
+}
+
+bool loadWholeWindows(const QString &filePath) {
+  const QSettings settings(filePath, QSettings::IniFormat);
+  return settings.value(QStringLiteral("capture/whole-windows"), true).toBool();
+}
+
+void saveWholeWindows(const QString &filePath, bool whole) {
+  QDir().mkpath(QFileInfo(filePath).absolutePath());
+  QSettings settings(filePath, QSettings::IniFormat);
+  settings.setValue(QStringLiteral("capture/whole-windows"), whole);
 }
 
 QString defaultConfigPath() {

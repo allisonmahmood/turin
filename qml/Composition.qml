@@ -16,6 +16,8 @@ Item {
     property real focusX: 0.5
     property real focusY: 0.5
     property var crop: edit.crop || [0, 0, 1, 1]
+    // Whether the crop still holds a corner of the recording.
+    property bool cornered: (crop[0] < 0.001 || crop[0] + crop[2] > 0.999) && (crop[1] < 0.001 || crop[1] + crop[3] > 0.999)
     property real pad: (edit.padding ?? 0.07) * width
     property real ratio: sourceAspect * crop[2] / crop[3]
     property real frameW: Math.min(width - 2 * pad, (height - 2 * pad) * ratio)
@@ -64,7 +66,8 @@ Item {
             y: shadowCaster.margin
             width: scene.frameW
             height: scene.frameH
-            radius: (scene.edit.corners ?? 0.015) * scene.width
+            // A recorded window has nothing outside its own round corners to show.
+            radius: Math.max((scene.edit.corners ?? 0.015) * scene.width, scene.cornered ? (scene.edit.sourceCorner ?? 0) * scene.frameW / scene.crop[2] : 0)
             color: "white"
         }
     }

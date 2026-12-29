@@ -1,5 +1,5 @@
 /** @fileoverview menu-bar.hpp: the status item, its menu, and the small card
- *  that records a new capture shortcut. The menu is AppKit's own, so it
+ *  that records a new shortcut. The menu is AppKit's own, so it
  *  looks and behaves as every menu bar menu does; the recorder is drawn in
  *  the chrome's colours. Off Cocoa (the offscreen platform, as in the
  *  checks) there is no menu bar and nothing is installed. */
@@ -8,6 +8,7 @@
 #include "capture.hpp"
 #include "chrome-theme.hpp"
 #include "login-item.h"
+#include "output-config.hpp"
 #include "overlay-chrome.hpp"
 #include "screen-permission.hpp"
 #include "updater.h"
@@ -254,7 +255,7 @@ QFont keyCapFont(const QString &text, int pixelSize) {
   return system;
 }
 
-/// The card on which the user presses a new capture shortcut. A chord is a
+/// The card on which the user presses a new shortcut. A chord is a
 /// key with ⌘, ⌥ or ⌃, or a function key alone, and never a key of the
 /// numeric keypad; Esc leaves the shortcut as it is and ⌫ removes it. Closes
 /// once `choose` takes a chord, and when the user turns to something else.
@@ -271,7 +272,7 @@ public:
     setAttribute(Qt::WA_DeleteOnClose);
     setAttribute(Qt::WA_QuitOnClose, false);
     setFocusPolicy(Qt::StrongFocus);
-    setWindowTitle(u"Capture Shortcut"_s);
+    setWindowTitle(u"Shortcut"_s);
     setFixedSize(kCard + QSize(2 * kShadow, 2 * kShadow));
   }
 
@@ -513,16 +514,40 @@ NSImage *statusImage() {
   return image;
 }
 
-/// The pictures Turin opens (Info.plist lists the same), for the open
-/// panel. UTType is found by name: the app does not link its framework.
-NSArray *imageTypes() {
+/// The same while a recording runs: a red dot in a ring, in colour, as the
+/// menu bar's own recording items are.
+NSImage *recordingImage() {
+  NSImage *image = [NSImage
+      imageWithSize:NSMakeSize(18, 18)
+            flipped:NO
+     drawingHandler:^BOOL(NSRect bounds) {
+       [NSColor.systemRedColor set];
+       NSBezierPath *ring = [NSBezierPath bezierPathWithOvalInRect:NSInsetRect(bounds, 2.5, 2.5)];
+       ring.lineWidth = 1.75;
+       [ring stroke];
+       [[NSBezierPath bezierPathWithOvalInRect:NSInsetRect(bounds, 5.5, 5.5)] fill];
+       return YES;
+     }];
+  image.accessibilityDescription = @"Turin, recording";
+  return image;
+}
+
+/// The pictures and videos Turin opens (Info.plist lists the same), for the
+/// open panel. UTType is found by name: the app does not link its framework.
+NSArray *documentTypes() {
   const Class type = NSClassFromString(@"UTType");
   NSMutableArray *types = [NSMutableArray array];
   for (NSString *identifier in @[
          @"public.png", @"public.jpeg", @"public.heic", @"public.tiff", @"org.webmproject.webp",
-         @"com.microsoft.bmp", @"com.compuserve.gif"
+         @"com.microsoft.bmp", @"com.compuserve.gif", @"public.mpeg-4",
+         @"com.apple.quicktime-movie", @"com.apple.m4v-video"
        ]) {
     if (id found = [type typeWithIdentifier:identifier])
+      [types addObject:found];
+  }
+  // macOS has no types of its own for these: whichever app's it goes by.
+  for (NSString *extension in @[ @"mkv", @"webm" ]) {
+    if (id found = [type typeWithFilenameExtension:extension])
       [types addObject:found];
   }
   return types;
@@ -533,27 +558,38 @@ NSArray *imageTypes() {
 /// The status item and its menu. GUI thread.
 @interface TurinMenuBar : NSObject <NSMenuDelegate>
 @property(nonatomic, readonly, strong) TurinLoginItem *login;
-- (instancetype)initWithActions:(MenuBarActions)actions hotkey:(QKeySequence)hotkey;
+- (instancetype)initWithActions:(MenuBarActions)actions
+                        capture:(QKeySequence)capture
+                         record:(QKeySequence)record;
+- (void)showRecording:(BOOL)recording;
 /// Takes the item off the menu bar and closes what it opened, for good.
 - (void)remove;
 @end
 
 @implementation TurinMenuBar {
   MenuBarActions _actions;
-  QKeySequence _hotkey;
+  QKeySequence _captureKey;
+  QKeySequence _recordKey;
+  BOOL _recording;
   NSStatusItem *_item;
   NSMenuItem *_capture;
-  NSMenuItem *_shortcut;
+  NSMenuItem *_record;
+  NSMenuItem *_captureShortcut;
+  NSMenuItem *_recordShortcut;
+  NSMenuItem *_wholeWindows;
   NSMenuItem *_permission;
   NSOpenPanel *_openPanel;
   TurinUpdater *_updater;
   QPointer<ShortcutRecorder> _recorder;
 }
 
-- (instancetype)initWithActions:(MenuBarActions)actions hotkey:(QKeySequence)hotkey {
+- (instancetype)initWithActions:(MenuBarActions)actions
+                        capture:(QKeySequence)capture
+                         record:(QKeySequence)record {
   if ((self = [super init])) {
     _actions = std::move(actions);
-    _hotkey = std::move(hotkey);
+    _captureKey = std::move(capture);
+    _recordKey = std::move(record);
     _item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     _item.button.image = statusImage();
     _item.button.toolTip = @"Turin";
@@ -561,10 +597,15 @@ NSArray *imageTypes() {
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Turin"];
     menu.delegate = self;
     _capture = [self add:@"Capture Screenshot" action:@selector(capture:) to:menu];
+    _record = [self add:@"" action:@selector(record:) to:menu];
     [self add:@"Edit Clipboard Image" action:@selector(editClipboard:) to:menu];
-    [self add:@"Open Image…" action:@selector(openImage:) to:menu];
+    [self add:@"Open Image or Video…" action:@selector(openDocument:) to:menu];
     [menu addItem:NSMenuItem.separatorItem];
-    _shortcut = [self add:@"" action:@selector(changeShortcut:) to:menu];
+    _wholeWindows = [self add:@"Capture Windows Whole, Even When Covered"
+                       action:@selector(toggleWholeWindows:)
+                           to:menu];
+    _captureShortcut = [self add:@"" action:@selector(changeShortcut:) to:menu];
+    _recordShortcut = [self add:@"" action:@selector(changeShortcut:) to:menu];
     _permission = [self add:@"" action:@selector(openOnboarding:) to:menu];
     if ([NSBundle.mainBundle objectForInfoDictionaryKey:@"SUPublicEDKey"]) {
       _login = [TurinLoginItem installedItem];
@@ -598,11 +639,18 @@ NSArray *imageTypes() {
 
 - (void)refresh {
   [_login refresh];
-  showShortcut(_capture, _hotkey);
-  const QString shortcut =
-      _hotkey.isEmpty() ? u"Shortcut: None (Set…)"_s
-                        : u"Shortcut: %1 (Change…)"_s.arg(shortcutText(_hotkey));
-  _shortcut.title = shortcut.toNSString();
+  showShortcut(_capture, _captureKey);
+  showShortcut(_record, _recordKey);
+  _record.title = _recording ? @"Stop Recording" : @"Record Screen";
+  const auto title = [](const QString &what, const QKeySequence &key) {
+    return (key.isEmpty() ? u"%1 Shortcut: None (Set…)"_s.arg(what)
+                          : u"%1 Shortcut: %2 (Change…)"_s.arg(what, shortcutText(key)))
+        .toNSString();
+  };
+  _captureShortcut.title = title(u"Screenshot"_s, _captureKey);
+  _recordShortcut.title = title(u"Recording"_s, _recordKey);
+  _wholeWindows.state = loadWholeWindows(defaultConfigPath()) ? NSControlStateValueOn
+                                                              : NSControlStateValueOff;
   _permission.title = hasScreenCapturePermission() ? @"Screen Recording: Granted"
                                                    : @"Screen Recording: Setup Required…";
 }
@@ -631,6 +679,22 @@ NSArray *imageTypes() {
   [self run:&MenuBarActions::onCapture];
 }
 
+- (void)record:(id)sender {
+  static_cast<void>(sender);
+  [self run:&MenuBarActions::onRecord];
+}
+
+- (void)showRecording:(BOOL)recording {
+  _recording = recording;
+  _item.button.image = recording ? recordingImage() : statusImage();
+  [self refresh];
+}
+
+- (void)toggleWholeWindows:(id)sender {
+  static_cast<void>(sender);
+  saveWholeWindows(defaultConfigPath(), !loadWholeWindows(defaultConfigPath()));
+}
+
 - (void)editClipboard:(id)sender {
   static_cast<void>(sender);
   [self run:&MenuBarActions::onEditClipboard];
@@ -646,7 +710,7 @@ NSArray *imageTypes() {
   [self run:&MenuBarActions::onQuit];
 }
 
-- (void)openImage:(id)sender {
+- (void)openDocument:(id)sender {
   static_cast<void>(sender);
   // An accessory app's panel opens behind the app in front otherwise.
   [NSApp activate];
@@ -658,7 +722,7 @@ NSArray *imageTypes() {
   panel.canChooseFiles = YES;
   panel.canChooseDirectories = NO;
   panel.allowsMultipleSelection = NO;
-  panel.allowedContentTypes = imageTypes();
+  panel.allowedContentTypes = documentTypes();
   _openPanel = panel;
   __weak TurinMenuBar *weakSelf = self;
   [panel beginWithCompletionHandler:^(NSModalResponse response) {
@@ -682,15 +746,16 @@ NSArray *imageTypes() {
 }
 
 - (void)changeShortcut:(id)sender {
-  static_cast<void>(sender);
+  const Hotkey which = sender == _recordShortcut ? Hotkey::Record : Hotkey::Capture;
   if (!_recorder) {
     __weak TurinMenuBar *weakSelf = self;
-    _recorder = new ShortcutRecorder(_hotkey, [weakSelf](const QKeySequence &chosen) {
+    const QKeySequence &current = which == Hotkey::Record ? _recordKey : _captureKey;
+    _recorder = new ShortcutRecorder(current, [weakSelf, which](const QKeySequence &chosen) {
       TurinMenuBar *menuBar = weakSelf;
       if (!menuBar || !menuBar->_actions.onHotkeyChanged ||
-          !menuBar->_actions.onHotkeyChanged(chosen))
+          !menuBar->_actions.onHotkeyChanged(which, chosen))
         return false;
-      menuBar->_hotkey = chosen;
+      (which == Hotkey::Record ? menuBar->_recordKey : menuBar->_captureKey) = chosen;
       [menuBar refresh];
       return true;
     });
@@ -739,10 +804,15 @@ void removeMenuBar() {
 
 void dismissLoginOffer() { [installed.login dismissOffer]; }
 
-void installMenuBar(MenuBarActions actions, const QKeySequence &hotkey) {
+void showRecording(bool recording) { [installed showRecording:recording]; }
+
+void installMenuBar(MenuBarActions actions, const QKeySequence &capture,
+                    const QKeySequence &record) {
   if (!onCocoa() || installed)
     return;
-  installed = [[TurinMenuBar alloc] initWithActions:std::move(actions) hotkey:hotkey];
+  installed = [[TurinMenuBar alloc] initWithActions:std::move(actions)
+                                            capture:capture
+                                             record:record];
   // Gone before the app's actions are: with the event loop, or, for an
   // application that never ran one, as the application goes.
   QObject::connect(qApp, &QCoreApplication::aboutToQuit, qApp, removeMenuBar);

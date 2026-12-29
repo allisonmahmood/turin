@@ -13,16 +13,19 @@ class QPainter;
 class QScreen;
 class QWindow;
 
-// The windows shown while recording, as layer-shell surfaces in Omasnap's style: the
-// countdown, a HUD with the elapsed time and a stop button, and an outline around the area.
+// The windows shown while recording, in Omasnap's style, as layer-shell surfaces or on macOS as
+// panels above everything: the countdown, a HUD with the elapsed time and a stop button, and an outline around the area.
 // Placement comes from layoutRecording(), for the monitors as they were when it began; when
 // the recorded monitor or the HUD's changes scale, size or rotation, displayChanged() says
-// so. Without Wayland (tests) nothing is shown.
+// so. Without a desktop (tests) nothing is shown.
 class RecordingChrome : public QObject {
     Q_OBJECT
   public:
     RecordingChrome(const RecordRequest &request, const QString &stopHint);
     ~RecordingChrome() override;
+    // Shows every window, blank until the countdown starts. ScreenCaptureKit can only leave out
+    // an app that has a window up.
+    void showBlank();
     // Shows every window with the countdown at `seconds`, or updates the countdown.
     void showCountdown(int seconds);
     void setStopHint(const QString &hint);
@@ -44,19 +47,19 @@ class RecordingChrome : public QObject {
 
   private:
     using Paint = std::function<void(QPainter &, const QRect &)>;
-    ChromeSurface *add(const QString &monitor, const QRect &global, bool input, Paint paint);
+    ChromeSurface *add(QScreen *screen, const QRect &global, bool input, Paint paint);
     void watch(QScreen *screen);
     void paintCountdown(QPainter &painter, const QRect &bounds) const;
     void paintHud(QPainter &painter, const QRect &bounds) const;
     RecordingLayout layout;
     QString hint;
-    int seconds = 0;
+    int seconds = 0; // 0 before the countdown: everything is blank
     bool cleared = false, concealed = false, stopHovered = false;
     std::unique_ptr<ChromeThemeWatcher> theme;
     std::vector<std::unique_ptr<ChromeSurface>> surfaces;
     ChromeSurface *countdown = nullptr, *hud = nullptr;
     QElapsedTimer elapsed;
-    QTimer tick;
+    QTimer tick, pulse; // the HUD's clock; on macOS, what keeps pictures coming
 };
 
 // CLOCK_MONOTONIC in nanoseconds: the clock Hyprland stamps captured frames with.

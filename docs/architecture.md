@@ -8,11 +8,44 @@ or [macOS](../snap/src/platform/macos/) implementation at build time. The
 ## macOS
 
 [`Turin.app`](../macos/app/app-host.mm) stays in the menu bar. The global
-shortcut, menu actions and requests forwarded from other launches all reach
+shortcuts, menu actions and requests forwarded from other launches all reach
 the same host. It checks capture permission and coordinates the picker,
 editor, previews and pins. ScreenCaptureKit supplies the pixels. Apple Vision
-handles text recognition. The Mac build has no scrolling capture or video
-process.
+handles text recognition. The Mac build has no scrolling capture.
+
+### Recording
+
+`turin-video`, beside `Turin` in the bundle, is the video process described
+[below](#omarchy): the same phases, commands, sessions, card, editor and
+exporter. [`VideoHost`](../macos/app/video-host.hpp) starts it when there is
+something to record or open. It exits when nothing is left. What is the Mac's
+own is in [`src/macos/`](../src/macos/).
+
+- **One app to macOS.** `turin-video` is Turin's child and shares its bundle and
+  signature, so it records with the permissions Turin has. Its phase and
+  anything to tell the user go to the app as JSON lines on stdout. An update
+  waits until it has exited. When the app quits or dies, it completes the
+  recording and exits too.
+- **Capture** ([`live-sources.mm`](../src/macos/live-sources.mm)).
+  ScreenCaptureKit delivers the picture, what plays and the microphone, and
+  AVFoundation the camera. An area is a cropped display, with every window of
+  Turin's left out by the filter, so the HUD may cover it and nothing hides. A
+  picked window is recorded by its window number, wherever it goes.
+- **One clock** ([`movie-writer.mm`](../src/macos/movie-writer.h)). Every
+  timestamp is on the host clock. The movie holds what happened from the end of
+  the countdown until the stop, on every track. The newest picture from before
+  opens it, and the last one is held until its end, because a still screen
+  sends none. ScreenCaptureKit holds a picture back until the screen is next
+  drawn, so Turin draws one point of it 30 times a second. Sound is placed by its
+  timestamps: gaps become silence, overlaps go, and a device whose clock runs
+  off is held within a few milliseconds.
+- **The file** is a QuickTime movie with named tracks, written in fragments, so
+  one cut short still opens. Its names are how Turin finds the camera, the
+  microphone and the desktop's sound when it opens the movie again.
+- **Exports** render `Composition.qml` with Metal
+  ([`ExportGpu`](../src/export-gpu.h)) and encode with VideoToolbox. Vision
+  finds the person for the camera's blur. The bundle carries its own `ffmpeg`
+  and `ffprobe` ([`ffmpeg.sh`](../scripts/macos/ffmpeg.sh)), LGPL alone.
 
 The application keeps its existing bundle identifier and settings directory
 across the rename. See [Mac verification](verifying.md#on-a-mac) for signing,
@@ -88,6 +121,7 @@ and 0 otherwise.
 
 ## Keeping Turin out of its own recordings
 
+This is Omarchy's side; [macOS](#recording) leaves Turin's windows out by itself.
 Hyprland can't leave a surface out of a screen capture, so nothing Turin paints may be
 in the encoded pixels. `Recorder` (`src/recorder.*`) and its worker (`scripts/capture.py`)
 make that hold:

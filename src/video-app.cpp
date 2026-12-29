@@ -10,13 +10,42 @@
 #include <QQmlEngine>
 #include <QQuickStyle>
 #include <QThread>
+#ifdef Q_OS_MACOS
+#include "platform-traits.hpp"
+#include <QDir>
+#include <QSettings>
+#include <mach-o/dyld.h>
+#endif
 
-int runVideoApp(int argc, char **argv) {
+namespace {
+#ifdef Q_OS_MACOS
+void preparePlatform() {
+    // FFmpeg and FFprobe come with Turin, beside this program.
+    char program[4096];
+    uint32_t size = sizeof program;
+    if (_NSGetExecutablePath(program, &size) == 0)
+        qputenv("PATH", QFile::encodeName(QFileInfo(QFile::decodeName(program)).canonicalPath()) + ":" +
+                            qgetenv("PATH"));
+    // Apple's own backend doesn't play the Matroska files a session is made of.
+    qputenv("QT_MEDIA_BACKEND", "ffmpeg");
+    // Preferences beside Turin's other files, never in ~/Library/Preferences.
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope,
+                       QDir(platformStateRoot()).filePath("omacap"));
+}
+#else
+void preparePlatform() {
     // As in Omasnap: LayerShellQt::Window::get gives only the overlay and the card a layer
     // role, so the floating editor and choosers keep Qt's xdg-shell integration. Qt's generic
     // platform theme skips loading GTK; choosers are Qt's own, styled from the Omarchy theme.
     qunsetenv("QT_WAYLAND_SHELL_INTEGRATION");
     qputenv("QT_QPA_PLATFORMTHEME", "generic");
+}
+#endif
+} // namespace
+
+int runVideoApp(int argc, char **argv) {
+    preparePlatform();
     QGuiApplication::setDesktopFileName("turin");
     nameVideoApp();
     QApplication app(argc, argv);

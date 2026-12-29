@@ -1,10 +1,11 @@
 /** @fileoverview Where Turin keeps its files on macOS: state and config in
  *  Application Support, runtime files in a private directory under Caches,
- *  never ~/Library/Preferences. Also the video process's side of video-ipc.h
- *  that shared code calls: macOS has no video process. */
+ *  never ~/Library/Preferences. The video process's directories, which
+ *  video-ipc.h and sessions.h declare, are among them. */
 #include "platform-traits.hpp"
 
 #include "capture.hpp"
+#include "sessions.h"
 #include "video-ipc.h"
 
 #include <QDir>
@@ -58,6 +59,6 @@ QString turinRuntimeDir() {
   return ensurePrivateDirectory(override) ? QDir::cleanPath(override) : QString();
 }
 
-std::optional<QJsonObject> askVideoOwner(const QJsonObject &, int) {
-  return std::nullopt;
+QString scratchRoot() {
+  return QDir(platformStateRoot()).filePath(QStringLiteral("omacap/scratch"));
 }

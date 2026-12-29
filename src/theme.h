@@ -3,6 +3,13 @@
 #include <QColor>
 #include <QFont>
 #include <QObject>
+#include <functional>
+
+// Where the palette that follows the desktop's appearance is: Omarchy's theme, or on macOS the one
+// Turin.app keeps in step with light and dark (macos/ui/theme-bridge.mm).
+QString systemThemeDirectory();
+// Whether that is a dark one, until its file has been read.
+bool systemThemeDark();
 
 // The same palette as the screenshot editor supplies the colours and
 // fonts for Turin's video UI. QML reads it as the `theme` context property; painted
@@ -65,13 +72,17 @@ class Theme : public QObject {
     QColor tooltipBorder() const { return chrome().tooltipBorder; }
     QColor toastBackground() const { return chrome().toastBackground; }
     QColor toastText() const { return chrome().toastText; }
-    // The current Omarchy wallpaper, the default video background.
-    QString wallpaper() const;
+    // The desktop's wallpaper, the default video background.
+    QString wallpaper() const { return wallpaperFinder()(); }
+    // The same, to be asked on any thread and after this has gone.
+    std::function<QString()> wallpaperFinder() const;
     // Omasnap's chrome faces: Adwaita Sans (Noto Sans fallback), and monospace for readouts.
     Q_INVOKABLE QFont font(int pixelSize, bool bold = false) const;
     Q_INVOKABLE QFont mono(int pixelSize, bool bold = false) const;
     // `color` with its alpha scaled by alpha/255, as Omasnap's chromeAlpha.
     Q_INVOKABLE QColor alpha(const QColor &color, int alpha) const;
+    // Key names as this platform writes them: "Ctrl+Z" is ⌘Z on a Mac.
+    Q_INVOKABLE QString keys(const QString &text) const;
   signals:
     void changed();
 

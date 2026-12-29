@@ -40,7 +40,8 @@ class VideoOwner : public QObject {
 };
 
 // Shows an error as a desktop notification, unless a capture is running (it would be
-// recorded); then it goes to stderr only.
+// recorded); then it goes to stderr only. On macOS Turin.app shows it, which started this process
+// and outlives it: {"event":"notify","message":…} on stdout asks it to.
 void notifyError(const QString &message);
 // The command `args` ask of the video process: record `--record-request <json>`, or open a
 // video file. Nothing when they ask for neither.

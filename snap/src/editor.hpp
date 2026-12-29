@@ -22,6 +22,7 @@
 #include <QTimer>
 #include <QWidget>
 
+#include <array>
 #include <optional>
 #include <memory>
 
@@ -516,7 +517,7 @@ public:
   void setRecordMode(bool record);
   [[nodiscard]] bool recordModeForTest() const { return recordMode_; }
   [[nodiscard]] QPoint modeSwitchCenterForTest(bool record) const {
-    return modeSwitchRects().value(record ? 1 : 0).center().toPoint();
+    return modeSwitchRects()[record ? 1 : 0].center().toPoint();
   }
   /// Whether an area is picked and the record bar is up. Test accessor.
   [[nodiscard]] bool recordBarShownForTest() const { return phase_ == Phase::Record; }
@@ -528,6 +529,10 @@ public:
   void setRecordHandoffForTest(std::function<QString(const RecordRequest &)> handoff) {
     recordHandoff_ = std::move(handoff);
   }
+  /// Replaces captureWindowPixels(), as no smoke suite has a covered window.
+  using WindowPixels =
+      std::function<bool(const MonitorInfo &, const WindowTarget &, QImage &, QString &)>;
+  void setWindowPixelsForTest(WindowPixels pixels) { windowPixels_ = std::move(pixels); }
   /// Blocks until the record bar's devices are listed. Test accessor.
   void waitForRecordDevices();
   /// The handoff Enter started; finished once the video process has it.
@@ -817,7 +822,7 @@ private:
   void applyLookControl(const QString &id);
   [[nodiscard]] QString lookStatus(const CaptureLook &look) const;
   /// The picker's Screenshot | Record switch, and which segment is where.
-  [[nodiscard]] QVector<QRectF> modeSwitchRects() const;
+  [[nodiscard]] std::array<QRectF, 2> modeSwitchRects() const;
   void paintModeSwitch(QPainter &painter);
   /// A control on the record bar or in its open device menu.
   struct RecordBarItem {
@@ -832,6 +837,9 @@ private:
   void paintRecordBar(QPainter &painter);
   /// The picked area, in logical pixels relative to the monitor.
   [[nodiscard]] QRectF recordArea() const;
+  /// Whether the pick is a window recorded by itself, wherever it goes,
+  /// rather than the part of the screen it is on.
+  [[nodiscard]] bool recordsWindow() const;
   [[nodiscard]] RecordRequest recordRequest() const;
   /// An area was picked in record mode: show the bar rather than capture.
   void enterRecordSetup();
@@ -1212,6 +1220,33 @@ private:
   QPointer<QDialog> chooser_;
   LookPopover lookPopover_ = LookPopover::None;
   bool recordMode_ = false;
+  /// What captureWindowPixels() made of a covered window.
+  struct RaisedWindow {
+    int index = -1;
+    /// Where it was asked for: a window over two monitors shows another part
+    /// of itself on each.
+    quint32 displayId = 0;
+    QRect rect;
+    QString stableId;
+    QImage image;
+  };
+  /// Fetches covered window `index` as it looks in front, unless it is here
+  /// or on its way. The picker shows it so while it is pointed at.
+  void raiseWindow(int index);
+  /// Whether picking `index` has to wait for raiseWindow().
+  [[nodiscard]] bool awaitsRaised(int index) const;
+  /// The windows raised so far, by index. A null image is one that couldn't
+  /// be: it is taken as the screen shows it.
+  QHash<int, QImage> raised_;
+  WindowPixels windowPixels_ = captureWindowPixels;
+  QFutureWatcher<RaisedWindow> raiseWatcher_;
+  /// From a fetch's start until its result is in raised_, which is later than
+  /// the watcher stops running.
+  bool raising_ = false;
+  /// A window picked before it was raised, picked again once it is; or -1.
+  int pickAfterRaise_ = -1;
+  /// The window the selection is, while editedMode_ is Window; or -1.
+  int chosenWindow_ = -1;
   /// The mode switch segment a press started on, or -1.
   int modeSwitchPress_ = -1;
   RecordDevices recordDevices_;

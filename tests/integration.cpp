@@ -307,6 +307,7 @@ class Integration : public QObject {
         b.discard();
     }
     void presentation() {
+        QSettings().setValue("editor/window", false); // where a Mac's editor doesn't start
         Studio s;
         auto &b = s.backend;
         QVERIFY(s.stage.load());
@@ -1574,18 +1575,24 @@ class Integration : public QObject {
         QSignalSpy finished(&b, &Backend::recordingFinished);
         QSignalSpy exits(&b, &Backend::exitRequested);
         const QString marker = recordingMarkerPath();
+#ifndef Q_OS_MACOS
         // Notifications shown before go as the recording starts.
         QFile shown(notificationIdsPath());
         QVERIFY(shown.open(QIODevice::WriteOnly));
         shown.write("41\n42\n");
         shown.close();
+#endif
         QVERIFY(b.startRecording(syntheticRequest(), true).isEmpty());
         QCOMPARE(b.phase(), QString("countdown"));
-        QCOMPARE(QFileInfo(notificationIdsPath()).size(), 0);
         const QList<qint64> pids = recordingMarkerPids();
-        QCOMPARE(pids.size(), 2);
         QCOMPARE(pids[0], QCoreApplication::applicationPid());
+#ifdef Q_OS_MACOS // captures in this process
+        QCOMPARE(pids.size(), 1);
+#else
+        QCOMPARE(QFileInfo(notificationIdsPath()).size(), 0);
+        QCOMPARE(pids.size(), 2);
         QVERIFY(processRunning(pids[1]));
+#endif
         QVERIFY(!b.startRecording(syntheticRequest(), true).isEmpty());
         const QString cancelled = b.original();
         b.stop();
@@ -1598,12 +1605,16 @@ class Integration : public QObject {
 
         QVERIFY(b.startRecording(syntheticRequest(), true).isEmpty());
         QTRY_COMPARE_WITH_TIMEOUT(b.phase(), QString("recording"), 15000);
+#ifndef Q_OS_MACOS
         const qint64 worker = recordingMarkerPids().value(1);
         QVERIFY(processRunning(worker));
+#endif
         QTest::qWait(1000);
         b.stop();
         QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(marker), 10000);
+#ifndef Q_OS_MACOS
         QVERIFY(!processRunning(worker));
+#endif
         QTRY_COMPARE_WITH_TIMEOUT(b.phase(), QString("editor"), 20000);
         QCOMPARE(finished.count(), 1);
         QVERIFY(b.duration() > .5 && b.duration() < 2.5);
@@ -1643,6 +1654,7 @@ class Integration : public QObject {
         QCOMPARE(b.phase(), QString("idle"));
         QVERIFY(b.sessionPath().isEmpty());
     }
+#ifndef Q_OS_MACOS
     // Turin's notifications are listed under a lock that no sender holds for long: a send that
     // fails is taken back, and one that hangs is given up on in time and stays listed, as it may
     // be up all the same. A lock held past that leaves what is on screen unknown, so a recording
@@ -1713,6 +1725,7 @@ class Integration : public QObject {
         b.stop();
         QTRY_COMPARE_WITH_TIMEOUT(b.phase(), QString("idle"), 10000);
     }
+#endif
     // Quitting mid-recording finalizes the file, which the next run recovers.
     void quitWhileRecording() {
         Theme t;
@@ -1789,6 +1802,7 @@ class Integration : public QObject {
         // log instead.
         QObject::disconnect(&b, &Backend::exitRequested, nullptr, nullptr);
         QObject::disconnect(&b, &Backend::backgroundError, nullptr, nullptr);
+#ifndef Q_OS_MACOS
         QTemporaryDir bin;
         QFile notifier(bin.filePath("omarchy-notification-send"));
         QVERIFY(notifier.open(QIODevice::WriteOnly));
@@ -1806,6 +1820,7 @@ class Integration : public QObject {
             lines.sort();
             return lines;
         };
+#endif
         const auto ask = [](const QJsonObject &command) {
             auto reply = QtConcurrent::run([command] { return askVideoOwner(command); });
             if (!QTest::qWaitFor([&] { return reply.isFinished(); }, 5000))
@@ -1835,11 +1850,14 @@ class Integration : public QObject {
         auto forwarded = QtConcurrent::run([open] { return forwardToVideoOwner(open); });
         QTRY_VERIFY(forwarded.isFinished());
         QCOMPARE(forwarded.result(), std::optional(1));
+#ifndef Q_OS_MACOS // Turin.app shows them there, and no recording holds them
         QVERIFY(!sendNotification({"Turin", "Recorded if it were shown."}));
         QTest::qWait(300);
         QVERIFY(notified().isEmpty());
+#endif
         QCOMPARE(ask(recordKey)["action"].toString(), QString("stopped"));
         QTRY_COMPARE_WITH_TIMEOUT(b.phase(), QString("idle"), 10000);
+#ifndef Q_OS_MACOS
         const QString didntOpen = "Turin was recording, so it didn't open delayed.mkv.";
         QTRY_COMPARE(notified(),
                      (QStringList{didntOpen, didntOpen,
@@ -1850,6 +1868,7 @@ class Integration : public QObject {
         QCOMPARE(shown.readAll(), QByteArray("?\n7\n?\n7\n?\n7\n"));
         QVERIFY(shown.remove()); // they would lengthen later tests' countdowns
         qputenv("PATH", path);
+#endif
 
         QCOMPARE(ask(open)["ok"].toBool(), true);
         QTRY_COMPARE_WITH_TIMEOUT(b.phase(), QString("editor"), 10000);
@@ -1891,7 +1910,12 @@ class Integration : public QObject {
         QVERIFY(owner.acquire());
         QProcess loser;
         loser.setProcessChannelMode(QProcess::ForwardedChannels);
-        loser.start(QCoreApplication::applicationDirPath() + "/turin",
+#ifdef Q_OS_MACOS
+        const QString program = "/macos/Turin.app/Contents/MacOS/turin-video";
+#else
+        const QString program = "/turin";
+#endif
+        loser.start(QCoreApplication::applicationDirPath() + program,
                     {QDir::current().absoluteFilePath("tests/out/delayed.mkv")});
         QVERIFY(loser.waitForStarted());
         QTest::qWait(1500); // it found the lock taken and nobody listening
@@ -2211,6 +2235,13 @@ int main(int argc, char **argv) {
     QApplication app(argc, argv);
     app.setApplicationName("turin-tests");
     app.setOrganizationName("Turin");
+#ifdef Q_OS_MACOS
+    // A Mac keeps an account's preferences wherever HOME points: these stay with the tests' state,
+    // as Turin's do with Turin's.
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope,
+                       qEnvironmentVariable("OMACAP_STATE_DIR", QDir::tempPath()));
+#endif
     if (app.arguments().contains("--export"))
         return exportRecording(app.arguments().last());
     QQuickStyle::setStyle("Basic");

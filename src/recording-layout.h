@@ -11,7 +11,8 @@
 // Where the recording chrome may go. Once a recording starts, nothing Turin paints may land
 // in the encoded area, so the HUD and outline stay outside a guard around it: beside the area
 // on its monitor, else on another monitor, else nowhere. The countdown is centred on the area;
-// it is gone before the first kept frame (see Recorder).
+// it is gone before the first kept frame (see Recorder). macOS leaves Turin's windows out of what
+// it captures, so there the HUD may cover the area rather than go to another monitor.
 
 struct Monitor {
     QString name;
@@ -31,8 +32,10 @@ struct RecordingLayout {
 QRect encodedArea(const RecordRequest &request);
 
 // Places the chrome for `request`. `monitors` lists every monitor, including the recorded one.
+// `mayCover`: nothing of Turin's is ever captured, so the HUD may go over the area. A recorded
+// window gets no outline, which would stay behind when it moves.
 RecordingLayout layoutRecording(const RecordRequest &request, const QList<Monitor> &monitors,
-                                QSize hudSize, QSize countdownSize);
+                                QSize hudSize, QSize countdownSize, bool mayCover = false);
 
 // The recorded monitor in `hyprctl -j monitors` output, as the capture worker watches it
 // (--display): its mode, scale, transform, position and mirroring. Nothing when it is gone or no

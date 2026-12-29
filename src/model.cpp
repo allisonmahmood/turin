@@ -149,27 +149,30 @@ QJsonObject Edit::json() const {
                               {"x", z.x},
                               {"y", z.y},
                               {"amount", z.amount}});
-    return {{"duration", duration},
-            {"spans", ss},
-            {"zooms", zs},
-            {"crop", QJsonArray{crop.x(), crop.y(), crop.width(), crop.height()}},
-            {"padding", padding},
-            {"corners", corners},
-            {"shadow", shadow},
-            {"windowTransparency", windowTransparency},
-            {"windowOpacity", windowOpacity},
-            {"cameraShape", cameraShape},
-            {"cameraCorners", cameraCorners},
-            {"cameraShadow", cameraShadow},
-            {"cameraBlur", cameraBlur},
-            {"cameraSize", cameraSize},
-            {"cameraX", cameraX},
-            {"cameraY", cameraY},
-            {"camera", camera},
-            {"mic", mic},
-            {"desktop", desktop},
-            {"background", background},
-            {"color", color}};
+    QJsonObject o{{"duration", duration},
+                  {"spans", ss},
+                  {"zooms", zs},
+                  {"crop", QJsonArray{crop.x(), crop.y(), crop.width(), crop.height()}},
+                  {"padding", padding},
+                  {"corners", corners},
+                  {"shadow", shadow},
+                  {"windowTransparency", windowTransparency},
+                  {"windowOpacity", windowOpacity},
+                  {"cameraShape", cameraShape},
+                  {"cameraCorners", cameraCorners},
+                  {"cameraShadow", cameraShadow},
+                  {"cameraBlur", cameraBlur},
+                  {"cameraSize", cameraSize},
+                  {"cameraX", cameraX},
+                  {"cameraY", cameraY},
+                  {"camera", camera},
+                  {"mic", mic},
+                  {"desktop", desktop},
+                  {"background", background},
+                  {"color", color}};
+    if (sourceCorner > 0)
+        o["sourceCorner"] = sourceCorner;
+    return o;
 }
 Edit Edit::fromJson(const QJsonObject &o) {
     Edit e;
@@ -209,6 +212,7 @@ Edit Edit::fromJson(const QJsonObject &o) {
 #define NUM(k, lo, hi) e.k = std::clamp(o[#k].toDouble(e.k), lo, hi)
     NUM(padding, 0., .25);
     NUM(corners, 0., .08);
+    NUM(sourceCorner, 0., .25);
     NUM(shadow, 0., 1.);
     NUM(windowOpacity, 0., 1.);
     const auto transparency = o["windowTransparency"].toString();

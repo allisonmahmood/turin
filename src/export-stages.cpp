@@ -1,30 +1,49 @@
 #include "export-stages.h"
+#include "child-process.h"
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <csignal>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <stdexcept>
+#ifndef Q_OS_MACOS
 #include <sys/mman.h>
-#include <sys/prctl.h>
+#endif
 #include <unistd.h>
 #include <utility>
 
 namespace {
-// A pipe takes 64 KiB by default, a few rows of a frame: each side would spend its time
-// waking the other. This is the most an unprivileged process may ask for.
-constexpr int pipeBytes = 1 << 20;
-
 struct Pipe {
     int read = -1, write = -1;
 };
 Pipe makePipe() {
     int fds[2];
-    if (::pipe2(fds, O_CLOEXEC) != 0)
+    if (!openPipe(fds))
         throw std::runtime_error("Could not create a pipe to FFmpeg");
-    ::fcntl(fds[1], F_SETPIPE_SZ, pipeBytes);
+#ifdef F_SETPIPE_SZ
+    // A pipe takes 64 KiB by default, a few rows of a frame: each side would spend its time
+    // waking the other. This is the most an unprivileged process may ask for. macOS has no such
+    // setting.
+    ::fcntl(fds[1], F_SETPIPE_SZ, 1 << 20);
+#endif
     return {fds[0], fds[1]};
+}
+// An open file no one else can see, which goes with its descriptor; -1 when there is none.
+int privateFile() {
+#ifdef Q_OS_MACOS
+    QByteArray path = qgetenv("TMPDIR");
+    path = (path.isEmpty() ? QByteArray("/tmp") : path) + "/turin-ffmpeg-XXXXXX";
+    const int file = ::mkstemp(path.data());
+    if (file >= 0) {
+        ::unlink(path.constData());
+        ::fcntl(file, F_SETFD, FD_CLOEXEC);
+    }
+    return file;
+#else
+    return ::memfd_create("ffmpeg", MFD_CLOEXEC);
+#endif
 }
 // Whether all of `bytes` came through; false at the end of the stream.
 bool readAll(int fd, uchar *data, qsizetype bytes) {
@@ -49,7 +68,7 @@ bool writeAll(int fd, const char *data, qsizetype bytes) {
 }
 } // namespace
 
-Ffmpeg::Ffmpeg() : said(::memfd_create("ffmpeg", MFD_CLOEXEC)) {
+Ffmpeg::Ffmpeg() : said(privateFile()) {
     if (said < 0)
         throw std::runtime_error("Could not prepare to run FFmpeg");
 }
@@ -60,8 +79,7 @@ Ffmpeg::~Ffmpeg() {
 }
 
 void Ffmpeg::start(const QStringList &args, std::function<void()> inChild) {
-    process.setChildProcessModifier([this, inChild = std::move(inChild)] {
-        ::prctl(PR_SET_PDEATHSIG, SIGKILL);
+    dieWithParent(process, SIGKILL, [this, inChild = std::move(inChild)] {
         ::signal(SIGPIPE, SIG_DFL);
         ::dup2(said, STDERR_FILENO);
         if (inChild)
@@ -73,7 +91,7 @@ void Ffmpeg::start(const QStringList &args, std::function<void()> inChild) {
 }
 
 // No timeout: long exports take as long as they take, and cancelling terminates this worker,
-// which kills FFmpeg through PDEATHSIG.
+// and FFmpeg goes with it (dieWithParent()).
 void Ffmpeg::finish() {
     // Waiting for one that has ended already fails, whatever came of it.
     while (process.state() != QProcess::NotRunning)
@@ -119,7 +137,7 @@ FrameSource::FrameSource(const QStringList &args, qsizetype frameBytes, Prepare 
         throw;
     }
     ::close(pipe.write);
-    reader = std::jthread([this, fd = pipe.read, frameBytes, prepare = std::move(prepare)] {
+    reader = std::thread([this, fd = pipe.read, frameBytes, prepare = std::move(prepare)] {
         read(fd, frameBytes, prepare);
         ::close(fd);
     });
@@ -183,7 +201,7 @@ FrameSink::FrameSink(const QStringList &args, qsizetype frameBytes) : frameBytes
         throw;
     }
     ::close(pipe.read);
-    writer = std::jthread([this, fd = pipe.write] {
+    writer = std::thread([this, fd = pipe.write] {
         send(fd);
         ::close(fd);
     });

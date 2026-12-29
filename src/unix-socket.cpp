@@ -3,10 +3,34 @@
 #include <QScopeGuard>
 #include <cerrno>
 #include <cstring>
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+
+namespace {
+// A socket that programs started later don't inherit and that never blocks. -1 when there is none.
+int openSocket() {
+#ifdef Q_OS_MACOS
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0)
+        return -1;
+    ::fcntl(fd, F_SETFD, FD_CLOEXEC);
+    ::fcntl(fd, F_SETFL, O_NONBLOCK);
+    const int on = 1; // what MSG_NOSIGNAL asks of each send elsewhere
+    ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+    return fd;
+#else
+    return ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+#endif
+}
+#ifdef Q_OS_MACOS
+constexpr int sendFlags = 0;
+#else
+constexpr int sendFlags = MSG_NOSIGNAL;
+#endif
+} // namespace
 
 int connectUnixSocket(const QByteArray &path) {
     sockaddr_un address{};
@@ -14,7 +38,7 @@ int connectUnixSocket(const QByteArray &path) {
     if (path.isEmpty() || path.size() >= qsizetype(sizeof address.sun_path))
         return -1;
     std::memcpy(address.sun_path, path.constData(), size_t(path.size()) + 1);
-    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    const int fd = openSocket();
     if (fd < 0)
         return -1;
     if (::connect(fd, reinterpret_cast<const sockaddr *>(&address), sizeof address) != 0) {
@@ -47,7 +71,7 @@ std::optional<QByteArray> askUnixSocket(const QByteArray &path, const QByteArray
     };
     for (qsizetype sent = 0; sent < request.size();) {
         const ssize_t part =
-            ::send(fd, request.constData() + sent, size_t(request.size() - sent), MSG_NOSIGNAL);
+            ::send(fd, request.constData() + sent, size_t(request.size() - sent), sendFlags);
         if (part >= 0)
             sent += part;
         else if (!retry(POLLOUT))

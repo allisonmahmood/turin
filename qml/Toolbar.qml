@@ -44,7 +44,7 @@ Row {
         ChromeButton {
             objectName: "undoButton"
             icon: "undo"
-            tooltip: toolbar.popover === "" ? "Undo · Ctrl+Z" : ""
+            tooltip: toolbar.popover === "" ? theme.keys("Undo · Ctrl+Z") : ""
             enabled: toolbar.editable && !toolbar.cropping
             onClicked: toolbar.triggered("undo")
         }
@@ -52,7 +52,7 @@ Row {
         ChromeButton {
             objectName: "redoButton"
             icon: "redo"
-            tooltip: toolbar.popover === "" ? "Redo · Ctrl+Shift+Z" : ""
+            tooltip: toolbar.popover === "" ? theme.keys("Redo · Ctrl+Shift+Z") : ""
             enabled: toolbar.editable && !toolbar.cropping
             onClicked: toolbar.triggered("redo")
         }

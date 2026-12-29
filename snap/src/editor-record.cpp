@@ -87,41 +87,32 @@ void CaptureEditor::waitForRecordDevices() {
   QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
 }
 
-QVector<QRectF> CaptureEditor::modeSwitchRects() const {
+std::array<QRectF, 2> CaptureEditor::modeSwitchRects() const {
   if (!kPlatformRecord)
     return {};
   const QFontMetricsF metrics(chromeFont(12, true));
-  const QStringList labels{QStringLiteral("Screenshot"), QStringLiteral("Record")};
-  qreal total = 4.0;
-  QVector<qreal> widths;
-  for (const QString &label : labels) {
-    // Record also carries its red dot.
-    widths.push_back(metrics.horizontalAdvance(label) +
-                     (label == QStringLiteral("Record") ? 44.0 : 30.0));
-    total += widths.constLast();
-  }
-  qreal x = (width() - total) / 2.0 + 2.0;
-  QVector<QRectF> rects;
-  for (const qreal segment : widths) {
-    rects.push_back(QRectF(x, 14.0, segment, 28.0));
-    x += segment;
-  }
-  return rects;
+  const qreal screenshot = metrics.horizontalAdvance(QStringLiteral("Screenshot")) + 30.0;
+  // Record also carries its red dot.
+  const qreal record = metrics.horizontalAdvance(QStringLiteral("Record")) + 44.0;
+  const qreal x = (width() - screenshot - record) / 2.0;
+  return {QRectF(x, 14.0, screenshot, 28.0), QRectF(x + screenshot, 14.0, record, 28.0)};
 }
 
 void CaptureEditor::paintModeSwitch(QPainter &painter) {
   if (!kPlatformRecord)
     return;
-  const QVector<QRectF> segments = modeSwitchRects();
+  const auto segments = modeSwitchRects();
+  // Not chosen between in the drawText() call: Xcode 16.4 leaves out a null check as it destroys
+  // a temporary picked from two literals there, and the picker crashed as it opened.
+  const std::array labels{QStringLiteral("Screenshot"), QStringLiteral("Record")};
   const ChromeTheme &theme = chromeTheme();
-  const QRectF panel = segments.constFirst().united(segments.constLast())
-                           .adjusted(-2, -2, 2, 2);
+  const QRectF panel = segments[0].united(segments[1]).adjusted(-2, -2, 2, 2);
   painter.save();
   drawChromePanel(painter, panel, theme, 10);
   painter.setFont(chromeFont(12, true));
-  for (qsizetype index = 0; index < segments.size(); ++index) {
+  for (size_t index = 0; index < segments.size(); ++index) {
     const bool active = (index == 1) == recordMode_;
-    const QRectF segment = segments.at(index);
+    const QRectF segment = segments[index];
     if (active) {
       painter.setPen(Qt::NoPen);
       painter.setBrush(theme.accent);
@@ -140,9 +131,7 @@ void CaptureEditor::paintModeSwitch(QPainter &painter) {
       text.adjust(14, 0, 0, 0);
     }
     painter.setPen(active ? theme.accentText : theme.foreground);
-    painter.drawText(text, Qt::AlignCenter,
-                     index == 0 ? QStringLiteral("Screenshot")
-                                : QStringLiteral("Record"));
+    painter.drawText(text, Qt::AlignCenter, labels[index]);
   }
   painter.restore();
 }
@@ -153,7 +142,15 @@ QRectF CaptureEditor::recordArea() const {
 }
 
 RecordRequest CaptureEditor::recordRequest() const {
-  return buildRecordRequest(liveMonitor_, recordArea(), recordChoices_);
+  RecordRequest request = buildRecordRequest(liveMonitor_, recordArea(), recordChoices_);
+  if (recordsWindow())
+    request.window = capture_.windows.at(chosenWindow_).stableId.toUInt();
+  return request;
+}
+
+bool CaptureEditor::recordsWindow() const {
+  return editedMode_ == CaptureMode::Window && chosenWindow_ >= 0 &&
+         chosenWindow_ < capture_.windows.size() && capture_.windows.at(chosenWindow_).whole;
 }
 
 QVector<CaptureEditor::RecordBarItem> CaptureEditor::recordBarItems() const {
@@ -178,8 +175,10 @@ QVector<CaptureEditor::RecordBarItem> CaptureEditor::recordBarItems() const {
   add(QStringLiteral("mic"), mic, chip(mic), !recordChoices_.mic.isEmpty());
   add(QStringLiteral("camera"), camera, chip(camera),
       !recordChoices_.camera.isEmpty());
-  add(QStringLiteral("desktop"), QStringLiteral("Desktop audio"),
-      chip(QStringLiteral("Desktop audio")), recordChoices_.desktopAudio);
+  // A window recorded by itself comes with what its app plays, and no more.
+  const QString desktop =
+      recordsWindow() ? QStringLiteral("App audio") : QStringLiteral("Desktop audio");
+  add(QStringLiteral("desktop"), desktop, chip(desktop), recordChoices_.desktopAudio);
   add(QStringLiteral("record"), QStringLiteral("Record"),
       metrics.horizontalAdvance(QStringLiteral("Record")) + 44.0, true);
   add(QStringLiteral("close"), {}, kItemHeight, false);
@@ -371,6 +370,10 @@ bool CaptureEditor::recordKey(QKeyEvent *event) {
     // Screenshot this area instead.
     recordMode_ = false;
     phase_ = Phase::Select;
+    if (recordsWindow()) {
+      chooseWindow(chosenWindow_);
+      return true;
+    }
     enterSelectedCapture(QStringLiteral("Area selected · Select moves layers · "
                                         "wheel zooms · outer handles crop"));
     update();

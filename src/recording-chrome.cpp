@@ -1,17 +1,26 @@
 #include "recording-chrome.h"
 #include "chrome-theme.hpp"
 #include "overlay-chrome.hpp"
+#include "theme.h"
 #include "video-icons.h"
+#ifdef Q_OS_MACOS
+#include "capture.hpp"
+#include "inactive-hover.hpp"
+#include "macos/video-windows.h"
+#include "platform.hpp"
+#else
 #include <LayerShellQt/Window>
+#include <wayland-client.h>
+#endif
 #include <QGuiApplication>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QScreen>
 #include <QWidget>
+#include <QWindow>
 #include <ctime>
 #include <optional>
 #include <utility>
-#include <wayland-client.h>
 
 qint64 monotonicNow() {
     timespec now;
@@ -33,6 +42,20 @@ QScreen *screenNamed(const QString &name) {
     return nullptr;
 }
 
+#ifdef Q_OS_MACOS
+constexpr char desktop[] = "cocoa";
+// Nothing to wait for: no frame ever holds a window of Turin's.
+void roundTrip() {}
+// Two monitors of one model share a name, so the display's id tells them apart.
+QScreen *recordedScreen(const RecordRequest &request) {
+    return platformScreenForMonitor({.name = request.monitor,
+                                     .geometry = request.monitorLogical,
+                                     .pixelSize = {},
+                                     .displayId = request.display});
+}
+#else
+constexpr char desktop[] = "wayland";
+QScreen *recordedScreen(const RecordRequest &request) { return screenNamed(request.monitor); }
 // Waits until the compositor has processed every request sent so far, without dispatching
 // Qt's own event queue.
 void roundTrip() {
@@ -43,6 +66,7 @@ void roundTrip() {
     wl_display_roundtrip_queue(wayland->display(), queue);
     wl_event_queue_destroy(queue);
 }
+#endif
 
 void panel(QPainter &painter, const QRect &bounds, const ChromeTheme &theme) {
     const qreal inset = theme.outline / 2.;
@@ -51,7 +75,7 @@ void panel(QPainter &painter, const QRect &bounds, const ChromeTheme &theme) {
 }
 } // namespace
 
-// A small layer-shell surface at a fixed spot on one monitor.
+// A small surface above everything else at a fixed spot on one monitor.
 class ChromeSurface : public QWidget {
   public:
     ChromeSurface(QScreen *screen, const QRect &global, bool input,
@@ -62,6 +86,14 @@ class ChromeSurface : public QWidget {
             setMouseTracking(true);
         else
             setWindowFlag(Qt::WindowTransparentForInput);
+#ifdef Q_OS_MACOS
+        setWindowFlags(windowFlags() | Qt::Tool | Qt::FramelessWindowHint |
+                       Qt::NoDropShadowWindowHint | Qt::WindowDoesNotAcceptFocus);
+        setAttribute(Qt::WA_ShowWithoutActivating);
+        setAttribute(Qt::WA_MacAlwaysShowToolWindow);
+        setScreen(screen);
+        setGeometry(global);
+#else
         resize(global.size());
         winId();
         windowHandle()->setScreen(screen);
@@ -75,12 +107,22 @@ class ChromeSurface : public QWidget {
         layer->setExclusiveZone(-1);
         layer->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityNone);
         layer->setScreen(screen);
+#endif
     }
     std::function<void(QPoint)> clicked;
     // The pointer's position as it moves over the surface, and nothing once it leaves.
     std::function<void(std::optional<QPoint>)> hovered;
 
   protected:
+#ifdef Q_OS_MACOS
+    // Qt resets some of this whenever it makes the window anew.
+    void showEvent(QShowEvent *event) override {
+        QWidget::showEvent(event);
+        floatWindow(*windowHandle(), Float::AboveEverything);
+        if (hovered)
+            hoverWhileInactive(*this);
+    }
+#endif
     void paintEvent(QPaintEvent *) override {
         QPainter painter(this);
         painter.setCompositionMode(QPainter::CompositionMode_Source);
@@ -108,19 +150,26 @@ class ChromeSurface : public QWidget {
 
 RecordingChrome::RecordingChrome(const RecordRequest &request, const QString &stopHint)
     : hint(stopHint) {
-    if (QGuiApplication::platformName() != "wayland")
+    if (QGuiApplication::platformName() != desktop)
         return;
+    QScreen *const recorded = recordedScreen(request);
     QList<Monitor> monitors;
     for (QScreen *screen : QGuiApplication::screens())
         monitors.append({screen->name(), screen->geometry()});
-    layout = layoutRecording(request, monitors, hudSize, countdownSize);
-    theme = std::make_unique<ChromeThemeWatcher>(chromeMode(), omarchyThemeDirectory());
+#ifdef Q_OS_MACOS
+    constexpr bool mayCover = true;
+#else
+    constexpr bool mayCover = false;
+#endif
+    layout = layoutRecording(request, monitors, hudSize, countdownSize, mayCover);
+    theme = std::make_unique<ChromeThemeWatcher>(chromeMode(), systemThemeDirectory(), nullptr,
+                                                 systemThemeDark());
     connect(theme.get(), &ChromeThemeWatcher::changed, this, [this] {
         for (auto &surface : surfaces)
             surface->update();
     });
     for (const QRect &strip : layout.outline)
-        add(request.monitor, strip, false, [](QPainter &painter, const QRect &bounds) {
+        add(recorded, strip, false, [](QPainter &painter, const QRect &bounds) {
             QPen pen(recordRed, bounds.height() < bounds.width() ? bounds.height() : bounds.width(),
                      Qt::DashLine, Qt::FlatCap);
             painter.setRenderHint(QPainter::Antialiasing, false);
@@ -134,7 +183,8 @@ RecordingChrome::RecordingChrome(const RecordRequest &request, const QString &st
                                  QPointF(middle.x(), bounds.bottom() + 1));
         });
     if (layout.hud) {
-        hud = add(layout.hudMonitor, *layout.hud, true,
+        hud = add(layout.hudMonitor == request.monitor ? recorded : screenNamed(layout.hudMonitor),
+                  *layout.hud, true,
                   [this](QPainter &painter, const QRect &bounds) { paintHud(painter, bounds); });
         if (hud) {
             hud->clicked = [this](QPoint at) {
@@ -158,14 +208,28 @@ RecordingChrome::RecordingChrome(const RecordRequest &request, const QString &st
     // Surfaces keep their place in logical pixels, relative to their monitor. A new scale,
     // size or rotation maps that place to other native pixels, perhaps in the encoded area. A
     // monitor that only moves maps it to the same ones.
-    watch(screenNamed(request.monitor));
+    watch(recorded);
     if (layout.hudMonitor != request.monitor)
         watch(screenNamed(layout.hudMonitor));
-    countdown = add(request.monitor, layout.countdown, false,
+    countdown = add(recorded, layout.countdown, false,
                     [this](QPainter &painter, const QRect &bounds) {
                         if (!cleared)
                             paintCountdown(painter, bounds);
                     });
+#ifdef Q_OS_MACOS
+    // ScreenCaptureKit can hold a picture back until something on the recorded screen is drawn
+    // again, then stamps it with the time it began to: up to a second off what it shows, and off
+    // the sound. So one point of it, left out of the recording as all of Turin is, is drawn all
+    // the time. Only a point: macOS 15 changes what is under it a picture before the rest.
+    if (recorded) {
+        auto *const point = add(recorded, QRect(recorded->geometry().topLeft(), QSize(1, 1)), false,
+                                [](QPainter &painter, const QRect &bounds) {
+                                    painter.fillRect(bounds, QColor(0, 0, 0, 1));
+                                });
+        connect(&pulse, &QTimer::timeout, point, qOverload<>(&QWidget::update));
+        pulse.setInterval(33);
+    }
+#endif
     tick.setInterval(1000);
     connect(&tick, &QTimer::timeout, this, [this] {
         if (hud)
@@ -175,15 +239,14 @@ RecordingChrome::RecordingChrome(const RecordRequest &request, const QString &st
 
 RecordingChrome::~RecordingChrome() = default;
 
-ChromeSurface *RecordingChrome::add(const QString &monitor, const QRect &global, bool input,
+ChromeSurface *RecordingChrome::add(QScreen *screen, const QRect &global, bool input,
                                     Paint paint) {
-    QScreen *screen = screenNamed(monitor);
     if (!screen)
         return nullptr;
     surfaces.push_back(std::make_unique<ChromeSurface>(
         screen, global, input,
         [this, paint = std::move(paint)](QPainter &painter, const QRect &bounds) {
-            if (!concealed)
+            if (!concealed && seconds > 0)
                 paint(painter, bounds);
         }));
     return surfaces.back().get();
@@ -204,6 +267,11 @@ void RecordingChrome::watch(QScreen *screen) {
     connect(screen, &QScreen::orientationChanged, this, check);
     connect(screen, &QScreen::logicalDotsPerInchChanged, this, check);
     connect(screen, &QScreen::physicalDotsPerInchChanged, this, check);
+}
+
+void RecordingChrome::showBlank() {
+    for (auto &surface : surfaces)
+        surface->show();
 }
 
 void RecordingChrome::showCountdown(int remaining) {
@@ -234,12 +302,16 @@ void RecordingChrome::startClock() {
         countdown->hide();
     elapsed.start();
     tick.start();
+#ifdef Q_OS_MACOS
+    pulse.start();
+#endif
     if (hud)
         hud->update();
 }
 
 void RecordingChrome::hide() {
     tick.stop();
+    pulse.stop();
     for (auto &surface : surfaces)
         surface->hide();
 }

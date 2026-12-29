@@ -43,7 +43,7 @@
 #include <tuple>
 #include <utility>
 
-static_assert(!kPlatformRecord && !kPlatformScrollCapture);
+static_assert(kPlatformRecord && !kPlatformScrollCapture);
 static_assert(kPlatformWindowModifier == Qt::ControlModifier);
 
 namespace {
@@ -273,12 +273,7 @@ QString refusal(const QStringList &arguments) {
 bool checkRefusals(QString &error) {
   for (const QStringList &arguments :
        {QStringList{QStringLiteral("--scroll")}, QStringList{QStringLiteral("scroll")},
-        QStringList{QStringLiteral("--record-picker")},
         // A pin is no way around it.
-        QStringList{QStringLiteral("--pin"), QStringLiteral("foo.png"),
-                    QStringLiteral("--record-picker")},
-        QStringList{QStringLiteral("--preview"), QStringLiteral("foo.png"),
-                    QStringLiteral("--record-picker")},
         QStringList{QStringLiteral("--pin"), QStringLiteral("foo.png"),
                     QStringLiteral("--scroll")}}) {
     if (const QString refused = refusal(arguments);
@@ -292,6 +287,7 @@ bool checkRefusals(QString &error) {
   for (const QStringList &arguments :
        {QStringList{}, QStringList{QStringLiteral("--capture-region")},
         QStringList{QStringLiteral("fullscreen"), QStringLiteral("--copy")},
+        QStringList{QStringLiteral("--record-picker")},
         QStringList{QStringLiteral("--pin"), QStringLiteral("foo.png")}}) {
     if (const QString refused = refusal(arguments); !refused.isEmpty()) {
       error = QStringLiteral("macOS refused \"%1\": %2").arg(arguments.join(u' '), refused);

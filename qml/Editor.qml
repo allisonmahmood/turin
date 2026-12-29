@@ -174,6 +174,8 @@ FocusScope {
             act(shift ? "redo" : "undo");
         else if (control && event.key === Qt.Key_Y && open && editable)
             act("redo");
+        else if (control && event.key === Qt.Key_W && Qt.platform.os === "osx")
+            requestClose();
         else if (!plain)
             handled = false;
         else if (event.key === Qt.Key_Space && open && editable)
@@ -244,7 +246,7 @@ FocusScope {
         floor: parent.height - 14
         ceiling: toolbar.y + toolbar.height + 12
         avoid: preview.picture
-        entries: [["Esc", "Back · close"], ["W", "Window"], ["E", "Export"], ["B F G P", "Backdrop · frame · glass · camera"], ["K", "Crop"], ["S", "Split at playhead"], ["Z", "Zoom at playhead"], ["C V", "Cut · select"], ["Del", "Delete selection"], ["← →", "Step a frame"], ["Space", "Play · pause"], ["Ctrl+Z", "Undo · Shift redoes"]]
+        entries: [["Esc", "Back · close"], ["W", "Window"], ["E", "Export"], ["B F G P", "Backdrop · frame · glass · camera"], ["K", "Crop"], ["S", "Split at playhead"], ["Z", "Zoom at playhead"], ["C V", "Cut · select"], ["Del", "Delete selection"], ["← →", "Step a frame"], ["Space", "Play · pause"], [theme.keys("Ctrl+Z"), theme.keys("Undo · Shift redoes")]]
     }
 
     Preview {

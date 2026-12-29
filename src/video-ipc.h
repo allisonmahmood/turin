@@ -40,6 +40,10 @@ QString videoOwnerSocketPath();
 QString recordingMarkerPath();
 // The processes recordingMarkerPath() lists; empty when there is none.
 QList<qint64> recordingMarkerPids();
+// Lists `pids` instead, in one step, so a reader sees the old list or all of the new one. Returns
+// what went wrong, or nothing. Only the video lock's holder calls it.
+QString publishRecordingMarker(const QList<qint64> &pids);
+void removeRecordingMarker();
 // Whether `pid` is running. One that has exited but not been reaped is not.
 bool processRunning(qint64 pid);
 

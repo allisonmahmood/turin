@@ -444,3 +444,8 @@ esac)sh";
                   QStringLiteral("omarchy-notification-send")} +
           captureNotificationArguments(message, imagePath));
 }
+
+bool captureWindowPixels(const MonitorInfo &, const WindowTarget &, QImage &, QString &error) {
+  error = QStringLiteral("Hyprland's windows are captured as the monitor shows them");
+  return false;
+}

@@ -1,4 +1,5 @@
 #include "backend.h"
+#include "child-process.h"
 #include "sessions.h"
 #include <QAudioDevice>
 #include <QCameraDevice>
@@ -17,10 +18,10 @@
 #include <QStandardPaths>
 #include <QUrl>
 #include <QUuid>
+#include <QtConcurrent/QtConcurrentRun>
 #include <algorithm>
 #include <cstdio>
 #include <signal.h>
-#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
@@ -151,6 +152,7 @@ Backend::Backend(Theme *t, Frames *f, QObject *p) : QObject(p), theme(t), frames
         if (recorded) {
             captureError = error;
             announceRecording = true;
+            state.sourceCorner = recorder.sourceCorner();
             // A recording that ended early says why; the card shows no messages.
             if (!error.isEmpty())
                 emit backgroundError(error);
@@ -163,7 +165,7 @@ Backend::Backend(Theme *t, Frames *f, QObject *p) : QObject(p), theme(t), frames
             fail(error);
     });
     connect(&worker, &QProcess::readyReadStandardOutput, this, &Backend::parseWorker);
-    worker.setChildProcessModifier([] { prctl(PR_SET_PDEATHSIG, SIGTERM); });
+    runAsWorker(worker, SIGTERM);
     connect(&worker, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
             [this](int code, QProcess::ExitStatus) {
                 parseWorker();
@@ -282,11 +284,27 @@ void Backend::newSession() {
     });
 }
 void Backend::snapshotWallpaper(const std::function<void(const QString &)> &done) {
+    const QString stem =
+        session + "/wallpaper-" + QUuid::createUuid().toString(QUuid::WithoutBraces) + ".";
+#ifdef Q_OS_MACOS
+    // On a thread of its own. The picture may be in a folder macOS guards, where the first look
+    // waits until the user has said whether Turin may, and neither a countdown nor quitting can
+    // wait for that: hence a pool nothing ever waits for.
+    static auto *const guarded = new QThreadPool;
+    QtConcurrent::run(guarded, [find = theme->wallpaperFinder(), stem] {
+        const QString path = find();
+        QImageReader reader(path);
+        const QString copy = stem + QString::fromLatin1(reader.format());
+        return !path.isEmpty() && reader.canRead() && QFile::copy(path, copy) ? copy : QString();
+    }).then(this, [this, done, asking = session](const QString &copy) {
+        if (!copy.isEmpty() && session == asking)
+            done(copy);
+    });
+    return;
+#endif
     const QString path = theme->wallpaper();
     if (path.isEmpty())
         return;
-    const QString stem =
-        session + "/wallpaper-" + QUuid::createUuid().toString(QUuid::WithoutBraces) + ".";
     // The file as it is, at once: re-encoding a 4K wallpaper held up the countdown for over a
     // second. Composition decodes no more of it than a 4K export needs.
     if (QImageReader reader(path); reader.canRead()) {
@@ -298,7 +316,7 @@ void Backend::snapshotWallpaper(const std::function<void(const QString &)> &done
     // A format only FFmpeg reads is converted in the background, and used once it has been.
     const QString converted = stem + "png", converting = session;
     auto ffmpeg = new QProcess(this);
-    ffmpeg->setChildProcessModifier([] { prctl(PR_SET_PDEATHSIG, SIGKILL); });
+    dieWithParent(*ffmpeg, SIGKILL);
     connect(ffmpeg, &QProcess::errorOccurred, ffmpeg, [ffmpeg](QProcess::ProcessError e) {
         if (e == QProcess::FailedToStart)
             ffmpeg->deleteLater();
@@ -342,9 +360,14 @@ QString Backend::startRecording(const RecordRequest &request, bool synthetic) {
     QDir().mkpath(videos);
     const QString name =
         videos + "/turin-" + QDateTime::currentDateTime().toString("yyyy-MM-dd_HH-mm-ss");
-    m_original = name + ".mkv";
+#ifdef Q_OS_MACOS
+    const QString suffix = ".mov"; // which anything on a Mac opens
+#else
+    const QString suffix = ".mkv";
+#endif
+    m_original = name + suffix;
     for (int i = 2; QFile::exists(m_original); ++i)
-        m_original = name + QString("-%1.mkv").arg(i);
+        m_original = name + QString("-%1").arg(i) + suffix;
     writeJson(session + "/capture.json", {{"mic", hasMic},
                                           {"desktop", hasDesktop},
                                           {"camera", hasCamera},
@@ -391,7 +414,7 @@ void Backend::loadFile(QString path) {
 void Backend::prepare(QString path, bool captured) {
     status("preparing", "Preparing the recording…");
     auto probe = new QProcess(this);
-    probe->setChildProcessModifier([] { prctl(PR_SET_PDEATHSIG, SIGKILL); });
+    dieWithParent(*probe, SIGKILL);
     connect(probe, &QProcess::errorOccurred, this, [this](QProcess::ProcessError e) {
         if (e == QProcess::FailedToStart)
             fail("Could not start ffprobe.");
@@ -409,13 +432,14 @@ void Backend::prepare(QString path, bool captured) {
             QJsonArray streams = o["streams"].toArray();
             QJsonObject video;
             int videoCount = 0;
-            QStringList audioTitles;
+            QStringList audioTitles, videoTitles;
             for (auto v : streams) {
                 auto s = v.toObject();
                 if (s["codec_type"] == "video") {
                     if (video.isEmpty())
                         video = s;
                     videoCount++;
+                    videoTitles << s["tags"].toObject()["title"].toString();
                 }
                 if (s["codec_type"] == "audio") {
                     // FFmpeg reports Matroska track names as "title", tags as "TITLE".
@@ -428,7 +452,7 @@ void Backend::prepare(QString path, bool captured) {
                 // An interrupted Matroska file can contain valid packets but no
                 // duration or seek index. Rebuild those in a separate file.
                 auto remux = new QProcess(this);
-                remux->setChildProcessModifier([] { prctl(PR_SET_PDEATHSIG, SIGKILL); });
+                dieWithParent(*remux, SIGKILL);
                 connect(remux, &QProcess::errorOccurred, this, [this](QProcess::ProcessError e) {
                     if (e == QProcess::FailedToStart)
                         fail("Could not start FFmpeg to recover the recording.");
@@ -491,10 +515,11 @@ void Backend::prepare(QString path, bool captured) {
             }
             state.duration = dur;
             state.spans = {{0, dur}};
-            // Turin titles its capture tracks (see capture.py). In other files a second
-            // track may be another language or commentary, so only the first is used.
+            // Turin titles its capture tracks (see capture.py, macos/movie-writer.mm). In other
+            // files a second track may be another language or commentary, so only the first is
+            // used.
             if (!captured) {
-                hasCamera = false;
+                hasCamera = videoTitles.contains("Camera");
                 hasDesktop = audioTitles.contains("Desktop");
                 hasMic = hasDesktop ? audioTitles.contains("Microphone") : !audioTitles.isEmpty();
             }
@@ -527,7 +552,7 @@ void Backend::prepare(QString path, bool captured) {
                                 .arg(origin, 0, 'f', 9)
                          << session + "/" + name + ".wav";
             auto demux = new QProcess(this);
-            demux->setChildProcessModifier([] { prctl(PR_SET_PDEATHSIG, SIGKILL); });
+            dieWithParent(*demux, SIGKILL);
             connect(demux, &QProcess::errorOccurred, this, [this](QProcess::ProcessError e) {
                 if (e == QProcess::FailedToStart)
                     fail("Could not start FFmpeg.");
@@ -1124,7 +1149,9 @@ void Backend::runExporter(const QJsonObject &job) {
     status("exporting");
     auto env = QProcessEnvironment::systemEnvironment();
     env.insert("QT_QPA_PLATFORM", "offscreen");
+#ifndef Q_OS_MACOS // Metal there, as the preview
     env.insert("QSG_RHI_BACKEND", "opengl");
+#endif
     env.insert("QT_QUICK_BACKEND", "rhi");
     worker.setProcessEnvironment(env);
     worker.start(QCoreApplication::applicationFilePath(), {"--export", path});
@@ -1138,10 +1165,6 @@ void Backend::cancelExport() {
                 worker.kill();
         });
     }
-}
-void Backend::revealExport() {
-    if (!m_lastExport.isEmpty())
-        QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(m_lastExport).absolutePath()));
 }
 void Backend::openExport() {
     if (!m_lastExport.isEmpty())

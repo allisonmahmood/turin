@@ -7,6 +7,8 @@
 #   4. the bundle renders a screenshot offscreen (--self-check) and dyld loads nothing from
 #      outside the bundle, /System or /usr/lib while it does
 #   5. Info.plist names dev.omacap.OmaCap as a menu bar app (LSUIElement) for macOS 15.0
+#   6. the bundled turin-video, ffmpeg and ffprobe export an edit with a blurred camera to MP4 and
+#      GIF, again loading nothing from outside
 # Runs every check, then exits 1 if any failed.
 # Usage: scripts/macos/verify-bundle.sh path/to/Turin.app
 set -euo pipefail
@@ -283,8 +285,49 @@ if [[ -n ${TURIN_SPARKLE_PUBLIC_KEY:-} ]]; then
 fi
 report 5 "Info.plist names dev.omacap.OmaCap, LSUIElement true, LSMinimumSystemVersion $minimum (version $version)" "$problems"
 
+# 6. An export, as the editor starts one: Qt Quick, its QML modules, Metal, Vision and FFmpeg, on
+# a PATH with nothing but the system's own programs.
+problems=
+video=$tmp/video
+mkdir "$video"
+bundled=$app/Contents/MacOS
+if ! { "$bundled/ffmpeg" -v error -f lavfi -i testsrc2=size=640x360:rate=30:duration=1 -c:v ffv1 "$video/screen.mkv" &&
+  "$bundled/ffmpeg" -v error -f lavfi -i testsrc2=size=640x480:rate=30:duration=1 -c:v ffv1 "$video/camera.mkv" &&
+  "$bundled/ffmpeg" -v error -f lavfi -i sine=duration=1 -c:a pcm_s16le "$video/mic.wav"; } 2> "$tmp/stderr"; then
+  problems+="ffmpeg could not make a recording to export: $(tail -n 3 "$tmp/stderr")"$'\n'
+fi
+for kind in mp4 gif; do
+  gif=false
+  [[ $kind == gif ]] && gif=true
+  cat > "$video/$kind.json" << JSON
+{"edit": {"duration": 1, "spans": [[0, 1]], "cameraBlur": 0.6}, "session": "$video",
+ "output": "$video/export.$kind", "gif": $gif, "width": 640, "fps": 30, "aspect": 1.7777,
+ "sourceWidth": 640, "screenStart": 0, "cameraStart": 0}
+JSON
+  env -i HOME="$HOME" PATH=/usr/bin:/bin TMPDIR="${TMPDIR:-/tmp}" \
+    OMACAP_STATE_DIR="$tmp/state" OMACAP_RUNTIME_DIR="$tmp/run" QT_QPA_PLATFORM=offscreen \
+    QT_QUICK_BACKEND=rhi DYLD_PRINT_LIBRARIES=1 \
+    "$exe" --export "$video/$kind.json" > "$tmp/stdout" 2> "$tmp/stderr" || true
+  if ! grep -q '"event":"done"' "$tmp/stdout"; then
+    problems+="the $kind export failed: $(tail -n 3 "$tmp/stdout")"$'\n'
+    problems+=$(grep -v '^dyld\[' "$tmp/stderr" | tail -n 10 || true)$'\n'
+    continue
+  fi
+  frames=$("$bundled/ffprobe" -v error -select_streams v:0 -count_frames \
+    -show_entries stream=nb_read_frames -of csv=p=0 "$video/export.$kind")
+  if [[ $frames != 30 ]]; then
+    problems+="the $kind export has $frames frames, not 30"$'\n'
+  fi
+  while IFS= read -r path; do
+    if ! inside "$(normalize "$path")"; then
+      problems+="loaded from outside: $path"$'\n'
+    fi
+  done < <(sed -nE 's/^dyld\[[0-9]+\]: <[^>]*> //p' "$tmp/stderr" | sort -u)
+done
+report 6 'turin-video exports an edit to MP4 and GIF with the bundled FFmpeg' "$problems"
+
 if ((failed)); then
-  echo "$failed of 5 checks failed for $app" >&2
+  echo "$failed of 6 checks failed for $app" >&2
   exit 1
 fi
-echo "All 5 checks passed for $app"
+echo "All 6 checks passed for $app"
