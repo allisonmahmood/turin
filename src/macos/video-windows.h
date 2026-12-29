@@ -13,10 +13,12 @@ enum class Float {
 void floatWindow(QWindow &window, Float level);
 // Gives a floating window the keys, which Turin needn't be the active app for.
 void takeKeyboard(QWindow &window);
-// Covers a whole screen with `window` as the capture overlay does, menu bar and notch included,
-// and gives it the keyboard.
+// Covers a whole screen with `window`, a Qt::Tool one, as the capture overlay does, menu bar and
+// notch included. It has the keyboard whether or not macOS lets Turin become the active app.
 void coverScreen(QWindow &window);
-// Whether Turin is in the Dock and in the app switcher, as it is while its editor is open.
+// Asks macOS to make Turin the active app.
+void activate();
+// Whether Turin is in the Dock and in the app switcher, as it is while its editor is a window.
 void setInDock(bool shown);
 // Brings Turin to the front with `window`, which the user just asked for.
 void bringForward(QWindow &window);

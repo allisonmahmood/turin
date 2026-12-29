@@ -120,7 +120,7 @@ exec 3> "$out/words"
 sleep 3
 echo cover >&3
 sleep 1
-read -r open_x open_y covered_x covered_y <<< "$(python3 -I tests/mac-live-check.py places "$out/target.json")"
+read -r open_x open_y covered_x covered_y edit_x edit_y <<< "$(python3 -I tests/mac-live-check.py places "$out/target.json")"
 rm -f "$HOME/Pictures/Screenshots/"turin-*.png
 echo "optionshift 21" >&3 # ⌥⇧4
 sleep 3
@@ -144,4 +144,13 @@ sleep 5
 screencapture -x "$out/after-screen.png"
 [[ $(newest) != "$before" ]] || { echo "FAIL: the picker recorded nothing" >&2; exit 1; }
 cp "$(newest)" "$out/picked.mov"
+# Edit on the card: the editor hovers over the desktop, with the keyboard, until Escape.
+echo "point $edit_x $edit_y" >&3
+sleep 1
+echo "click $edit_x $edit_y" >&3
+sleep 4
+screencapture -x "$out/editor-screen.png"
+echo "key 53" >&3
+sleep 2
+screencapture -x "$out/escaped-screen.png"
 python3 -I tests/mac-live-check.py check "$out" "$covered_x" "$covered_y" "$mic"

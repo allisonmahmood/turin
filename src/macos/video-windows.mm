@@ -33,6 +33,17 @@ void joinEverySpace(NSWindow *window) {
         NSWindowCollectionBehaviorStationary | NSWindowCollectionBehaviorIgnoresCycle;
 }
 
+// A panel that never activates Turin, and can have the keys all the same.
+void neverActivate(NSWindow *window) {
+    // Setting floatingPanel resets the level, so this comes before it.
+    if ([window isKindOfClass:NSPanel.class]) {
+        ((NSPanel *)window).floatingPanel = YES;
+        window.styleMask |= NSWindowStyleMaskNonactivatingPanel;
+    }
+    if ([window respondsToSelector:@selector(_setPreventsActivation:)])
+        [window _setPreventsActivation:YES];
+}
+
 void makeClear(NSWindow *window) {
     window.opaque = NO;
     window.backgroundColor = NSColor.clearColor;
@@ -47,13 +58,7 @@ void floatWindow(QWindow &shown, Float level) {
     NSWindow *window = nativeView(shown).window;
     if (!window)
         return;
-    // Setting floatingPanel resets the level, so it comes first.
-    if ([window isKindOfClass:NSPanel.class]) {
-        ((NSPanel *)window).floatingPanel = YES;
-        window.styleMask |= NSWindowStyleMaskNonactivatingPanel;
-    }
-    if ([window respondsToSelector:@selector(_setPreventsActivation:)])
-        [window _setPreventsActivation:YES];
+    neverActivate(window);
     window.level = level == Float::Card ? NSFloatingWindowLevel : NSScreenSaverWindowLevel;
     joinEverySpace(window);
     makeClear(window);
@@ -71,6 +76,7 @@ void coverScreen(QWindow &shown) {
     NSWindow *window = view.window;
     if (!window)
         return;
+    neverActivate(window);
     makeClear(window);
     window.animationBehavior = NSWindowAnimationBehaviorNone;
     joinEverySpace(window);
@@ -83,6 +89,11 @@ void coverScreen(QWindow &shown) {
     [NSApp activate];
     [window makeFirstResponder:view];
     [window makeKeyAndOrderFront:nil];
+}
+
+void activate() {
+    if (onCocoa())
+        [NSApp activate];
 }
 
 void setInDock(bool shown) {

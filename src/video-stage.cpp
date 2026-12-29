@@ -37,32 +37,33 @@ void placeInCorner(QQuickWindow *window, QScreen *screen) {
 }
 
 #ifdef Q_OS_MACOS
-// A window like any other app's to start with, which can go behind what the user looks something
-// up in. W covers the screen instead.
-constexpr bool windowedByDefault = true;
-
 void registerWindowRules(QObject *) {}
 
-// The card goes to the screen the pointer is on, and takes the keyboard only once it is clicked.
-// What makes it float comes once it is shown (showSurfaces()).
-void placeCard(QQuickWindow *window) {
+// The card and the overlay are panels, on the screen the pointer is on. What makes them float
+// comes once they are shown (showSurfaces()).
+QScreen *makePanel(QQuickWindow *window) {
     window->setFlags(Qt::Tool | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint);
     // What Qt::WA_MacAlwaysShowToolWindow sets for a widget: AppKit hides an inactive app's
     // tool windows otherwise, and Turin is seldom the active one.
     window->setProperty("_q_macAlwaysShowToolWindow", true);
     QScreen *under = QGuiApplication::screenAt(QCursor::pos());
-    placeInCorner(window, under ? under : QGuiApplication::primaryScreen());
+    return under ? under : QGuiApplication::primaryScreen();
 }
+// Takes the keyboard only once it is clicked.
+void placeCard(QQuickWindow *window) { placeInCorner(window, makePanel(window)); }
 void placeOverlay(QQuickWindow *window) {
-    window->setFlags(Qt::Window | Qt::FramelessWindowHint);
-    window->setGeometry(QGuiApplication::primaryScreen()->geometry());
+    QScreen *screen = makePanel(window);
+    window->setScreen(screen);
+    window->setGeometry(screen->geometry());
 }
 // Every chooser is the system's own, and comes up over a window. Not over the overlay.
 bool overlayYields() { return true; }
-void setOverlayKeyboard(QQuickWindow *, bool) {}
+// The chooser would open behind the app in front otherwise.
+void setOverlayKeyboard(QQuickWindow *, bool exclusive) {
+    if (!exclusive)
+        activate();
+}
 #else
-constexpr bool windowedByDefault = false;
-
 bool onWayland() {
     return QGuiApplication::platformName() == "wayland";
 }
@@ -137,7 +138,7 @@ QString uniquePath(const QString &stem, const QString &suffix) {
 
 VideoStage::VideoStage(QQmlEngine &engine, Backend &backend, Theme &theme)
     : engine(engine), backend(backend), editorComponent(&engine), cardComponent(&engine),
-      lastPhase(backend.phase()), m_windowed(QSettings().value("editor/window", windowedByDefault).toBool()) {
+      lastPhase(backend.phase()), m_windowed(QSettings().value("editor/window", false).toBool()) {
     registerChromeTypes();
     // The overlay dims the desktop rather than covering it, and the card has round corners.
     QQuickWindow::setDefaultAlphaBuffer(true);
@@ -356,13 +357,18 @@ void VideoStage::destroyHost(QPointer<QQuickWindow> &host) {
 void VideoStage::showSurfaces() {
     if (editorOpen && editorHost && !editorHost->isVisible() && !choosing) {
 #ifdef Q_OS_MACOS
-        setInDock(true);
+        setInDock(m_windowed);
 #endif
         editorHost->show();
         editorHost->requestActivate();
         editorItem->forceActiveFocus();
 #ifdef Q_OS_MACOS
-        m_windowed ? bringForward(*editorHost) : coverScreen(*editorHost);
+        if (m_windowed) {
+            bringForward(*editorHost);
+        } else {
+            coverScreen(*editorHost);
+            hoverWhileInactive(*editorHost);
+        }
 #endif
     }
     if (cardHost && !cardHost->isVisible()) {
@@ -390,6 +396,9 @@ bool VideoStage::eventFilter(QObject *watched, QEvent *event) {
 #ifdef Q_OS_MACOS
     if (event->type() == QEvent::MouseButtonPress && watched == cardHost)
         takeKeyboard(*cardHost);
+    // Asked again: macOS may have declined as the overlay opened.
+    if (event->type() == QEvent::MouseButtonPress && watched == editorHost)
+        activate();
 #endif
     if (event->type() != QEvent::Close)
         return false;
